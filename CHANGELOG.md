@@ -1,7 +1,5 @@
 **Added**
-- Real chunks now dissolve into LODs for the transition
-- Zooming in sharpens the spot you're aiming at first, at full block detail
-- End islands now have their real shape
-- Small floating End islands now show up in LODs
-- End cities are visible from much further away
+- Lava pool LOD Generation with glowing at night
+- Boulders, desert wells and more are more accurate now
+- Switch to toggle Distant Structures
 - Bug fixes
