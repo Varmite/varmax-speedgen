@@ -3,6 +3,8 @@
   <img src="icon-rounded.png" width="512" alt="VarMax SpeedGen icon">
 </p>
 
+![FPS comparison: 16 fps on the left, 42 fps with Varmax on the right](Wide%20comaprison.jpg)
+
 *Warning: This is currently a beta, and WILL have bugs. Don't expect a flawless experience*
 
 **Here are some cool things to know about Varmax in its current state:**
