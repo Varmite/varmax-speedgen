@@ -119,6 +119,98 @@ public final class TreeCheck {
 		}
 	}
 
+	/** Boulders, ice spikes, icebergs, desert wells and the pillars of the End against the real ones. Returns the middle of one of each in the overworld. */
+	public static List<BlockPos> compareLandmarks(final ServerLevel level, final ServerLevel end) {
+		boolean fits = compareBlocks(end, "end pillars", 0, 0, state -> state.is(Blocks.OBSIDIAN), 0.95) & compareBlocks(end, "end pillars", -64, -64, state -> state.is(Blocks.OBSIDIAN), 0.95);
+		List<BlockPos> places = new ArrayList<>();
+		for (ResourceKey<Biome> biome : List.of(Biomes.OLD_GROWTH_PINE_TAIGA, Biomes.ICE_SPIKES, Biomes.DEEP_FROZEN_OCEAN)) {
+			BlockPos found = level.findClosestBiome3d(holder -> holder.is(biome), new BlockPos(0, 80, 0), 12800, 32, 64).getFirst();
+			// Whole tiles of it, as there is little to see at its edge.
+			List<BlockPos> tiles = BlockPos.betweenClosedStream(-10, 0, -10, 10, 0, 10).map(at -> new BlockPos((found.getX() >> 6) + at.getX() << 6, 0, (found.getZ() >> 6) + at.getZ() << 6))
+				.filter(at -> IntStream.range(0, 9).allMatch(i -> level.getUncachedBiome(at.getX() + i / 3 * 31, 80, at.getZ() + i % 3 * 31).is(biome)))
+				.sorted(Comparator.comparingDouble(found::distSqr)).limit(4).toList();
+			places.add(tiles.getFirst().offset(32, 80, 32));
+			for (BlockPos tile : tiles) {
+				fits &= compareBlocks(level, biome.identifier().getPath(), tile.getX(), tile.getZ(),
+					state -> state.is(Blocks.MOSSY_COBBLESTONE) || state.is(Blocks.PACKED_ICE) || state.is(Blocks.BLUE_ICE), 0.5);
+			}
+		}
+		BlockPos well = findWell(level);
+		places.add(well);
+		fits &= compareBlocks(level, "desert well", well.getX() >> 6 << 6, well.getZ() >> 6 << 6, state -> state.is(Blocks.SANDSTONE) || state.is(Blocks.SANDSTONE_SLAB), 0.8);
+		if (!fits) {
+			throw new AssertionError("LOD landmarks do not match the generated ones");
+		}
+		return places;
+	}
+
+	/** Columns with lava on top, in the same place and at the same height: where LODs have some, and in as many places where they have none. */
+	public static BlockPos comparePools(final ServerLevel level) {
+		LodSampler sampler = sampler(level);
+		List<BlockPos> origins = new ArrayList<>();
+		for (ResourceKey<Biome> biome : List.of(Biomes.PLAINS, Biomes.DESERT, Biomes.SAVANNA, Biomes.FOREST)) {
+			BlockPos found = level.findClosestBiome3d(holder -> holder.is(biome), new BlockPos(0, 80, 0), 6400, 32, 64).getFirst();
+			for (int i = 0; i < 49; i++) {
+				origins.add(new BlockPos((found.getX() >> 6) - 3 + i / 7 << 6, 0, (found.getZ() >> 6) - 3 + i % 7 << 6));
+			}
+		}
+		List<LodSampler.Tile> tiles = origins.parallelStream().map(origin -> sampler.sample(origin.getX(), origin.getZ(), 1)).toList();
+		int[] checked = new int[2];
+		int real = 0;
+		int same = 0;
+		int lods = 0;
+		TreeMap<Integer, BlockPos> places = new TreeMap<>();
+		TreeMap<String, Integer> instead = new TreeMap<>();
+		for (int i = 0; i < tiles.size(); i++) {
+			LodSampler.Tile tile = tiles.get(i);
+			if (checked[Arrays.stream(tile.surface()).anyMatch(state -> state != null && state.is(Blocks.LAVA)) ? 0 : 1]++ >= 12) {
+				continue;
+			}
+			int before = same;
+			BlockPos place = null;
+			for (int x = 0; x < 64; x++) {
+				for (int z = 0; z < 64; z++) {
+					int blockX = origins.get(i).getX() + x;
+					int blockZ = origins.get(i).getZ() + z;
+					level.getChunk(blockX >> 4, blockZ >> 4);
+					int y = level.getHeight(Heightmap.Types.WORLD_SURFACE, blockX, blockZ) - 1;
+					BlockState state = level.getBlockState(new BlockPos(blockX, y, blockZ));
+					int index = tile.index(x, z);
+					boolean lod = tile.surface()[index] != null && tile.surface()[index].is(Blocks.LAVA);
+					boolean lava = state.is(Blocks.LAVA);
+					real += lava ? 1 : 0;
+					lods += lod ? 1 : 0;
+					if (lava && lod && tile.ground()[index] == y) {
+						same++;
+						place = new BlockPos(blockX, y, blockZ);
+					} else if (lava || lod) {
+						instead.merge("%s, LOD %s, %d,%d".formatted(state.getBlock().getDescriptionId().substring(16), tile.surface()[index], blockX >> 4, blockZ >> 4), 1, Integer::sum);
+					}
+				}
+			}
+			if (place != null) {
+				places.put(same - before, place);
+			}
+		}
+		System.out.printf("[speedgen] lava pools: %d real columns, %d in LODs, %d the same; %s%n", real, lods, same, most(instead, 12));
+		if (places.isEmpty() || same < real * 0.6 || same < lods * 0.6) {
+			throw new AssertionError("LOD lava pools do not match the generated ones");
+		}
+		return places.lastEntry().getValue();
+	}
+
+	/** They are rare, so LODs look for one. */
+	private static BlockPos findWell(final ServerLevel level) {
+		LodSampler sampler = sampler(level);
+		BlockPos desert = level.findClosestBiome3d(holder -> holder.is(Biomes.DESERT), new BlockPos(0, 80, 0), 12800, 32, 64).getFirst();
+		int size = 24;
+		return IntStream.range(0, size * size).parallel().mapToObj(i -> sampler.sample((desert.getX() >> 7) - size / 2 + i / size << 7, (desert.getZ() >> 7) - size / 2 + i % size << 7, 2))
+			.flatMap(tile -> tile.growth().models().long2ObjectEntrySet().stream())
+			// Four slabs around the one full block in the middle of its roof.
+			.filter(entry -> entry.getValue().is(Blocks.SANDSTONE_SLAB)).map(entry -> BlockPos.of(entry.getLongKey()))
+			.min(Comparator.comparingDouble(pos -> pos.distSqr(desert))).orElseThrow(() -> new AssertionError("No desert well in LODs"));
+	}
+
 	/** Everything built out of anything but plain ground and plants, for one structure of each kind; returns where they are. */
 	public static List<int[]> compareStructures(final ServerLevel level) {
 		List<ResourceKey<Structure>> structures = level.dimension() == Level.END ? List.of(BuiltinStructures.END_CITY) : List.of(
@@ -166,7 +258,7 @@ public final class TreeCheck {
 				for (LodTrees.Run run : runs == null ? new LodTrees.Run[0] : runs) {
 					lod += wanted.test(run.state()) ? run.top() - run.bottom() : 0;
 				}
-				for (int y = tile.ground()[tile.index(x, z)] + 1; y <= level.getHeight(Heightmap.Types.WORLD_SURFACE, pos.getX(), pos.getZ()); y++) {
+				for (int y = Math.max(level.getMinY(), tile.ground()[tile.index(x, z)] + 1); y <= level.getHeight(Heightmap.Types.WORLD_SURFACE, pos.getX(), pos.getZ()); y++) {
 					BlockState state = level.getBlockState(pos.setY(y));
 					if (!wanted.test(state)) {
 						continue;

@@ -47,6 +47,7 @@ import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.level.entity.EntityTypeTest;
 import net.minecraft.world.level.gameevent.GameEvent;
 import net.minecraft.world.level.levelgen.Heightmap;
+import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager;
 import net.minecraft.world.level.lighting.LevelLightEngine;
 import net.minecraft.world.level.material.Fluid;
 import net.minecraft.world.level.material.FluidState;
@@ -64,6 +65,16 @@ final class TreeLevel implements WorldGenLevel {
 	final LongOpenHashSet built = new LongOpenHashSet();
 	/** Set while structures are placed: unlike features, they also replace the ground itself. */
 	boolean building;
+	/** Set while features such as ice spikes are placed, which count as built. */
+	boolean landmark;
+	/** Set while lava pools, boulders and icebergs are placed, which may dig into the ground. */
+	boolean groundwork;
+	/** The air and lava of pools under the ground, until digging reaches them. */
+	private final Long2ObjectOpenHashMap<BlockState> pools = new Long2ObjectOpenHashMap<>();
+	/** How many blocks of dirt are under the surface of each cell. Only known for ice spikes, whose roots use up more random numbers the deeper they get, which moves the next spike. */
+	int @Nullable [] soil;
+	/** The ground before any lava pools were dug, once there are some. */
+	private int @Nullable [] undug;
 	private final int[] ground;
 	/** Exclusive top of the fluid on each cell, or NO_GROUND. */
 	private final int[] water;
@@ -127,6 +138,9 @@ final class TreeLevel implements WorldGenLevel {
 		if (top == LodSampler.NO_GROUND || pos.getY() > top) {
 			return top != LodSampler.NO_GROUND && pos.getY() < this.water[cell] ? this.fluid : Blocks.AIR.defaultBlockState();
 		}
+		if (this.soil != null && pos.getY() < top && pos.getY() >= top - this.soil[cell]) {
+			return Blocks.DIRT.defaultBlockState();
+		}
 		return pos.getY() == top && this.surface[cell] != null ? this.surface[cell] : Blocks.STONE.defaultBlockState();
 	}
 
@@ -134,11 +148,15 @@ final class TreeLevel implements WorldGenLevel {
 	public boolean setBlock(final BlockPos pos, final BlockState state, final @Block.UpdateFlags int updateFlags, final int updateLimit) {
 		int cell = this.cell(pos.getX(), pos.getZ());
 		if (this.ground[cell] != LodSampler.NO_GROUND && pos.getY() <= this.ground[cell]) {
+			boolean pool = this.groundwork && (state.is(Blocks.CAVE_AIR) || state.getBlock() instanceof LiquidBlock);
 			boolean sampled = Math.floorMod(pos.getX() - this.minX, this.step) == 0 && Math.floorMod(pos.getZ() - this.minZ, this.step) == 0;
 			// Village paths, farmland and floors. The sampler shares this array, so the ground takes on their look.
 			// Also gravel, clay and podzol, but on coarse cells not the bit of dirt under each trunk.
 			if (sampled && pos.getY() == this.ground[cell] && this.column(pos.getX(), pos.getZ()) >= 0 && coversGround(state) && (this.building || this.step == 1 || !state.is(Blocks.DIRT))) {
 				this.surface[cell] = state;
+			} else if (sampled && pool) {
+				this.pools.put(pos.asLong(), state);
+				this.dig(cell, pos.getX(), pos.getZ());
 			}
 			return true;
 		}
@@ -148,7 +166,8 @@ final class TreeLevel implements WorldGenLevel {
 			return true;
 		}
 		this.blocks.put(pos.asLong(), state);
-		if (this.building) {
+		// Coarse icebergs are not, so that they join the ones the surface rules make.
+		if (this.building || this.landmark || this.groundwork && !(this.step == LodTrees.MAX_STEP && (state.is(BlockTags.ICE) || state.is(Blocks.SNOW_BLOCK)))) {
 			this.built.add(pos.asLong());
 		} else {
 			this.built.remove(pos.asLong());
@@ -165,6 +184,19 @@ final class TreeLevel implements WorldGenLevel {
 		return true;
 	}
 
+	/** Lowers the ground while its highest block is air. shortcut: land that hangs over a pool stays filled, upgrade if pools in slopes look too small. */
+	private void dig(final int cell, final int x, final int z) {
+		BlockState top = this.pools.get(BlockPos.asLong(x, this.ground[cell], z));
+		if (this.undug == null && top != null && top.isAir()) {
+			this.undug = this.ground.clone();
+		}
+		while (top != null && top.isAir()) {
+			this.ground[cell]--;
+			top = this.pools.get(BlockPos.asLong(x, this.ground[cell], z));
+			this.surface[cell] = top != null ? top : this.surface[cell] != null && this.surface[cell].is(Blocks.GRASS_BLOCK) ? Blocks.DIRT.defaultBlockState() : this.surface[cell];
+		}
+	}
+
 	private static boolean coversGround(final BlockState state) {
 		return state.getBlock() instanceof LiquidBlock || state.getBlock() instanceof PathBlock || state.getBlock() instanceof FarmlandBlock
 			|| state.isCollisionShapeFullBlock(EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
@@ -173,7 +205,9 @@ final class TreeLevel implements WorldGenLevel {
 	@Override
 	public int getHeight(final Heightmap.Types type, final int x, final int z) {
 		int cell = this.cell(x, z);
-		int top = this.ground[cell];
+		// The WG height maps are frozen before features run.
+		boolean frozen = type == Heightmap.Types.OCEAN_FLOOR_WG || type == Heightmap.Types.WORLD_SURFACE_WG;
+		int top = (frozen && this.undug != null ? this.undug : this.ground)[cell];
 		boolean floor = type == Heightmap.Types.OCEAN_FLOOR || type == Heightmap.Types.OCEAN_FLOOR_WG;
 		if (this.water[cell] > top && !floor) {
 			top = this.water[cell] - 1;
@@ -185,8 +219,7 @@ final class TreeLevel implements WorldGenLevel {
 			Heightmap.Types closest = floor ? type : Heightmap.Types.WORLD_SURFACE_WG;
 			return this.source().generator().getFirstFreeHeight(x, z, closest, this, this.source().structureState().randomState());
 		}
-		// The WG height maps are frozen before features run.
-		if (column >= 0 && type != Heightmap.Types.OCEAN_FLOOR_WG && type != Heightmap.Types.WORLD_SURFACE_WG) {
+		if (column >= 0 && !frozen) {
 			top = Math.max(top, (type == Heightmap.Types.MOTION_BLOCKING_NO_LEAVES ? this.placedNoLeaves : this.placed)[column]);
 		}
 		return top == LodSampler.NO_GROUND ? this.getMinY() : top + 1;
@@ -357,6 +390,10 @@ final class TreeLevel implements WorldGenLevel {
 			throw unsupported();
 		}
 		return this.source;
+	}
+
+	StructureTemplateManager templates() {
+		return this.source().templates();
 	}
 
 	ChunkGenerator generator() {

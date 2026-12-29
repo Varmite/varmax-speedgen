@@ -14,6 +14,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.QuartPos;
 import net.minecraft.resources.Identifier;
+import net.minecraft.tags.BlockTags;
 import net.minecraft.util.Mth;
 import net.minecraft.util.context.ContextMap;
 import net.minecraft.world.level.biome.Biome;
@@ -549,6 +550,7 @@ public final class LodSampler {
 		Arrays.fill(spires, NO_GROUND);
 		Int2ObjectOpenHashMap<Overhang> overhangs = new Int2ObjectOpenHashMap<>();
 		Long2ObjectOpenHashMap<BlockState> icebergs = new Long2ObjectOpenHashMap<>();
+		int[] soil = new int[size * size];
 		BlockState[][] walls = near ? new BlockState[size * size][] : null;
 
 		for (int x = 0; x < size; x++) {
@@ -594,6 +596,14 @@ public final class LodSampler {
 							blocks.put(BlockPos.asLong(blockX, at, blockZ), state);
 						}
 					}, blockX, blockZ, Math.max(ground[index] + 1, water[index]));
+				} else if (biomes[index].is(Biomes.ICE_SPIKES) && step <= LodTrees.MAX_STEP) {
+					BlockState below;
+					do {
+						soil[index]++;
+						rules.updateY(soil[index] + 1, y - minY + 1 - soil[index], waterHeight, y - soil[index]);
+						below = evaluator.tryApply(blockX, y - soil[index], blockZ);
+					} while (below != null && below.is(BlockTags.SUBSTRATE_OVERWORLD) && soil[index] < WALL_DEPTH);
+					soil[index]--;
 				}
 				if (near && !this.end && x >= border && z >= border && x < size - border && z < size - border) {
 					int lowest = Math.min(Math.min(ground[index - 1], ground[index + 1]), Math.min(ground[index - size], ground[index + size]));
@@ -622,6 +632,7 @@ public final class LodSampler {
 			TreeLevel level = this.trees.level(
 				ground, water, surface, size, columns.blockX(0), columns.blockZ(0), step, seaLevel, this.settings.defaultFluid(), reuse(biomes, ground, columns, blockBiomes)
 			);
+			level.soil = soil;
 			// shortcut: from cells of two blocks on, the gaps in between are simply filled, upgrade if icebergs change shape while sharpening.
 			icebergs.long2ObjectEntrySet().fastForEach(entry -> {
 				BlockPos corner = BlockPos.of(entry.getLongKey());
@@ -637,7 +648,15 @@ public final class LodSampler {
 					present.add(noiseBiomes.getNoiseBiome(QuartPos.fromBlock(columns.blockX(i / size)), 0, QuartPos.fromBlock(columns.blockZ(i % size))));
 				}
 			}
+			int[] before = overhangs.isEmpty() ? null : ground.clone();
+			BlockState[] surfaceBefore = overhangs.isEmpty() ? null : surface.clone();
 			growth = this.trees.grow(level, present, structures, originX, originZ, step);
+			overhangs.int2ObjectEntrySet().forEach(entry -> {
+				int index = entry.getIntKey();
+				if (ground[index] != before[index] || surface[index] != surfaceBefore[index]) {
+					entry.setValue(resurface(entry.getValue(), ground[index], surface[index]));
+				}
+			});
 		} else if (!structures.isEmpty()) {
 			growth = new LodTrees.Growth(LodTrees.outlines(structures, originX, originZ, step), Long2ObjectMaps.emptyMap());
 		}
@@ -794,6 +813,24 @@ public final class LodSampler {
 			top = i + 1 < edges.length ? edges[i + 1] : bottom;
 		}
 		return new Overhang(NO_GROUND, NO_GROUND, filling, rock.reversed().toArray(LodTrees.Run[]::new));
+	}
+
+	/** The rock again after a lava pool or a village path changed the top of the land. */
+	private static Overhang resurface(final Overhang overhang, final int ground, final @Nullable BlockState surface) {
+		List<LodTrees.Run> rock = new ArrayList<>();
+		boolean solid = false;
+		for (LodTrees.Run run : overhang.rock()) {
+			solid |= run.bottom() <= ground && ground < run.top();
+			if (run.bottom() < ground) {
+				rock.add(new LodTrees.Run(run.bottom(), Math.min(run.top(), ground), run.state()));
+			}
+		}
+		if (!solid) {
+			// Only air is left there, which real pools do not form over either.
+			return overhang;
+		}
+		rock.add(new LodTrees.Run(ground, ground + 1, surface == null ? NOT_AIR : surface));
+		return new Overhang(overhang.floor(), overhang.water(), overhang.surface(), rock.toArray(LodTrees.Run[]::new));
 	}
 
 	/** Whether the cell beside another one is still in the square; indices wrap around at its sides. */

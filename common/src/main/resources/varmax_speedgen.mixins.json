@@ -3,6 +3,6 @@
 	"package": "varmax.speedgen.mixin",
 	"compatibilityLevel": "JAVA_25",
 	"mixins": ["ClientboundCustomPayloadPacketMixin", "MinecraftServerMixin", "ServerGamePacketListenerMixin", "ServerboundCustomPayloadPacketMixin"],
-	"client": ["CameraMixin", "CappedProcessorMixin", "ClientPacketListenerMixin", "EndCityPieceMixin", "EntityTypeMixin", "FogRendererMixin", "GameRendererMixin", "LevelExtractorMixin", "LevelRendererMixin", "MinecraftMixin", "PaleMossDecoratorMixin", "ShaderManagerMixin", "SodiumChunkRendererMixin", "SodiumDistanceMixin", "SodiumFadeMixin", "SodiumPipelinesMixin", "SpriteContentsAccessor", "StructureTemplateMixin", "TreeFeatureMixin"],
+	"client": ["CameraMixin", "CappedProcessorMixin", "ClientPacketListenerMixin", "EndCityPieceMixin", "EntityTypeMixin", "FogRendererMixin", "GameRendererMixin", "LevelExtractorMixin", "LevelRendererMixin", "MinecraftMixin", "PaleMossDecoratorMixin", "ShaderManagerMixin", "SodiumChunkRendererMixin", "SodiumDistanceMixin", "SodiumFadeMixin", "SodiumPipelinesMixin", "SpriteContentsAccessor", "StructureTemplateMixin", "TemplateFeatureMixin", "TreeFeatureMixin"],
 	"injectors": { "defaultRequire": 1 }
 }

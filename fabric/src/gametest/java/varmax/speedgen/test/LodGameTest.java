@@ -40,7 +40,7 @@ import varmax.speedgen.LodOption;
 import varmax.speedgen.LodRenderer;
 import varmax.speedgen.TreeCheck;
 
-/** Opens a normal world (SPEEDGEN_SCENES=server, wide, start, speed, zoom, chunks, village, structures, ravine, land, quality, options, close or trees for the other parts), waits for LODs to cover it and takes screenshots into build/run/clientGameTest/screenshots. */
+/** Opens a normal world (SPEEDGEN_SCENES=server, wide, start, speed, zoom, chunks, village, structures, landmarks, pools, ravine, land, quality, options, close or trees for the other parts), waits for LODs to cover it and takes screenshots into build/run/clientGameTest/screenshots. */
 public final class LodGameTest implements FabricClientGameTest {
 	@Override
 	public void runTest(final ClientGameTestContext context) {
@@ -102,6 +102,32 @@ public final class LodGameTest implements FabricClientGameTest {
 				for (int yaw : new int[]{0, 90, 180, 270}) {
 					this.shoot(context, world, "far" + yaw, city.getX(), 180, city.getZ(), yaw, 8);
 				}
+				return;
+			}
+			if ("pools".equals(System.getenv("SPEEDGEN_SCENES")) || "landmarks".equals(System.getenv("SPEEDGEN_SCENES"))) {
+				boolean pools = "pools".equals(System.getenv("SPEEDGEN_SCENES"));
+				List<BlockPos> places = world.getServer().computeOnServer(server -> pools ? List.of(TreeCheck.comparePools(server.overworld())) : TreeCheck.compareLandmarks(server.overworld(), server.getLevel(Level.END)));
+				List<String> names = pools ? List.of("pool") : List.of("boulders", "spikes", "icebergs", "well");
+				for (boolean real : new boolean[]{false, true}) {
+					context.runOnClient(minecraft -> {
+						minecraft.getWindow().setWindowed(1280, 720);
+						minecraft.options.renderDistance().set(real ? 12 : 2);
+					});
+					for (int i = 0; i < names.size(); i++) {
+						BlockPos place = places.get(i);
+						// Just past the last real chunk.
+						this.shoot(context, world, names.get(i) + (real ? "_real" : ""), place.getX(), Math.max(place.getY(), 63) + 45, place.getZ() - 45, 0, 45);
+					}
+				}
+				context.runOnClient(minecraft -> minecraft.options.renderDistance().set(2));
+				if (pools) {
+					world.getServer().runCommand("time set midnight");
+					this.shoot(context, world, "pool_night", places.getFirst().getX(), places.getFirst().getY() + 45, places.getFirst().getZ() - 45, 0, 45);
+					return;
+				}
+				world.getServer().runCommand("execute in minecraft:the_end run tp @a 0 90 -130 0 0");
+				context.waitTicks(40);
+				this.shoot(context, world, "pillars", 0, 90, -130, 0, 0);
 				return;
 			}
 			if ("caves".equals(System.getenv("SPEEDGEN_SCENES"))) {

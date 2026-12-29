@@ -39,6 +39,8 @@ final class LodMaterials {
 	private static final int FLUID = 8;
 	/** The four entries after this one hold the corners of a model quad. */
 	private static final int MODEL = 16;
+	/** Lava. Models are never fluids, so both flags together are free for it. */
+	private static final int GLOWING = FLUID | MODEL;
 
 	private final BlockStateModelSet models = Minecraft.getInstance().getModelManager().getBlockStateModelSet();
 	private final BlockColors blockColors = Minecraft.getInstance().getBlockColors();
@@ -213,7 +215,7 @@ final class LodMaterials {
 		}
 		float[] overlayColor = new float[3];
 		float overlayCoverage = overlay == null ? 0.0F : average(overlay, overlayColor);
-		int flags = 1 | (baseTint >= 0 ? BASE_TINTED : 0) | (overlay != null ? OVERLAY : 0) | (fluid ? FLUID : 0);
+		int flags = 1 | (baseTint >= 0 ? BASE_TINTED : 0) | (overlay != null ? OVERLAY : 0) | (!fluid ? 0 : state.getLightEmission() > 0 ? GLOWING : FLUID);
 		int[] entry = {origin(base), base.contents().width() | base.contents().height() << 16, overlay == null ? 0 : origin(overlay), flags};
 		int id = this.add(entry);
 		int layer = Math.max(baseTint, overlayTint);

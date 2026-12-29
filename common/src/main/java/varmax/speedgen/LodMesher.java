@@ -18,6 +18,7 @@ import net.minecraft.world.level.ColorResolver;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.LeavesBlock;
+import net.minecraft.world.level.block.LiquidBlock;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
@@ -224,7 +225,8 @@ final class LodMesher {
 	private long look(final BlockState state, final Direction face, final float brightness) {
 		LodMaterials.Material material = this.materials.get(state, face);
 		int tint = state.is(Blocks.WATER) ? this.waterTint() : material.tint(state, this.tints, this.pos);
-		return this.step <= TEXTURED_STEP ? pack(tint, material.id()) : pack(similar(material.average(tint, this.near ? 1.0F : brightness)), 0);
+		// Lava keeps its material, which makes it glow.
+		return this.step <= TEXTURED_STEP || state.is(Blocks.LAVA) ? pack(tint, material.id()) : pack(similar(material.average(tint, this.near ? 1.0F : brightness)), 0);
 	}
 
 	private int waterTint() {
@@ -273,7 +275,7 @@ final class LodMesher {
 			LodTrees.Run crown = this.sampler.trees().canopy(biomeHolder, surface).crown(this.hash(x, z));
 			this.runs[index] = crown == null ? null : new LodTrees.Run[]{new LodTrees.Run(ground + 1 + crown.bottom(), ground + 1 + crown.top(), crown.state())};
 		}
-		boolean snowy = !submerged && !this.hasTrees(index) && this.freezes(biome, ground + 1);
+		boolean snowy = !submerged && !this.hasTrees(index) && !(surface.getBlock() instanceof LiquidBlock) && this.freezes(biome, ground + 1);
 		if (!this.near && this.hasTrees(index)) {
 			light *= TREE_SHADE;
 		}
@@ -412,6 +414,10 @@ final class LodMesher {
 
 	/** The colour that ends up like the water's surface after lod.vsh shades it as a wall. */
 	private static long seaWallLook(final long look, final int direction) {
+		if (look >>> 32 != 0L) {
+			// Glows the same from all sides.
+			return look;
+		}
 		float shade = direction <= SOUTH ? 0.8F : 0.6F;
 		int color = 0;
 		for (int shift = 16; shift >= 0; shift -= 8) {
@@ -556,7 +562,7 @@ final class LodMesher {
 			this.pos.set(this.originX + x * this.step, run.bottom(), this.originZ + z * this.step);
 			// Leaves on rock are see-through.
 			if (i < rocks || i + 1 == runs.length || runs[i + 1].bottom() > run.top()) {
-				boolean snowy = i + 1 == runs.length && (i < rocks || run.state().getBlock() instanceof LeavesBlock) && this.top[index] != LodSampler.NO_GROUND
+				boolean snowy = i + 1 == runs.length && (i < rocks && !(run.state().getBlock() instanceof LiquidBlock) || run.state().getBlock() instanceof LeavesBlock || run.state().is(Blocks.PACKED_ICE)) && this.top[index] != LodSampler.NO_GROUND
 					&& this.freezes(this.tile.biomes()[this.tile.index(x, z)].value(), run.top());
 				this.top(UP, x, z, run.top(), this.look(snowy ? SNOW : run.state(), Direction.UP, 1.0F), this.shades(UP, x, run.top() - 1, z));
 			}

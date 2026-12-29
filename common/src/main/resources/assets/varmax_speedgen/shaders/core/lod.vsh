@@ -33,6 +33,8 @@ void main() {
     int id = int(quad.w & 0xFFFFu);
     material = id == 0 ? uvec4(0u) : texelFetch(LodMaterials, id);
     bool fluid = (material.w & 8u) != 0u;
+    // Lava, see LodMaterials.
+    bool glowing = (material.w & 24u) == 24u;
     material.w |= uint(direction) << 5u | quad.z << 8u;
     float brightness = float(vertex == 0 ? quad.y >> 24u : vertex == 1 ? quad.z >> 24u : vertex == 2 ? (quad.w >> 16u) & 255u : quad.w >> 24u) / 255.0;
     float bottom = float(int(quad.y << 20u) >> 20);
@@ -75,11 +77,11 @@ void main() {
         brightness *= ColorModulator.x > 1.5 ? 255.0 / 225.0 : 1.0;
         part = cell >> 5u;
     }
-    posAndLight = vec4(pos, brightness);
+    posAndLight = vec4(pos, glowing ? 1.0 : brightness);
     float distance = length(pos);
     float haze = max(1.0 - exp(-distance / ColorModulator.y), linear_fog_value(distance, FogEnvironmentalStart, FogEnvironmentalEnd));
     uvAndHaze = vec3(blockUv, max(haze, linear_fog_value(distance, FogRenderDistanceStart, FogRenderDistanceEnd)));
-    lightAndFade = vec4(sample_lightmap(Sampler2, vec2(0.0, 1.0)).rgb, TextureMat[0][part.x + 2u * part.y]);
+    lightAndFade = vec4(sample_lightmap(Sampler2, vec2(glowing ? 1.0 : 0.0, 1.0)).rgb, TextureMat[0][part.x + 2u * part.y]);
     gl_Position = ProjMat * ModelViewMat * vec4(pos, 1.0);
     // Depth is reversed. LODs dissolve in front of a new chunk instead of flickering with it.
     gl_Position.z *= 1.0 + ColorModulator.w;

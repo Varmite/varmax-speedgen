@@ -9,6 +9,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Comparator;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -40,16 +41,25 @@ import net.minecraft.world.level.levelgen.WorldgenRandom;
 import net.minecraft.world.level.levelgen.XoroshiroRandomSource;
 import net.minecraft.world.level.levelgen.feature.AbstractHugeMushroomFeature;
 import net.minecraft.world.level.levelgen.feature.BambooFeature;
+import net.minecraft.world.level.levelgen.feature.BlockBlobFeature;
 import net.minecraft.world.level.levelgen.feature.BlockColumnFeature;
+import net.minecraft.world.level.levelgen.feature.BlueIceFeature;
 import net.minecraft.world.level.levelgen.feature.DiskFeature;
 import net.minecraft.world.level.levelgen.feature.ChorusPlantFeature;
+import net.minecraft.world.level.levelgen.feature.EndGatewayFeature;
 import net.minecraft.world.level.levelgen.feature.EndIslandFeature;
+import net.minecraft.world.level.levelgen.feature.EndSpikeFeature;
 import net.minecraft.world.level.levelgen.feature.Feature;
 import net.minecraft.world.level.levelgen.feature.FallenTreeFeature;
+import net.minecraft.world.level.levelgen.feature.IcebergFeature;
+import net.minecraft.world.level.levelgen.feature.LakeFeature;
 import net.minecraft.world.level.levelgen.feature.SimpleBlockFeature;
+import net.minecraft.world.level.levelgen.feature.SpikeFeature;
+import net.minecraft.world.level.levelgen.feature.TemplateFeature;
 import net.minecraft.world.level.levelgen.feature.TreeFeature;
 import net.minecraft.world.level.levelgen.feature.VinesFeature;
 import net.minecraft.world.level.levelgen.feature.stateproviders.BlockStateProvider;
+import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager;
 import net.minecraft.world.level.levelgen.placement.FeaturePlacer;
 import net.minecraft.world.level.levelgen.placement.PlacedFeature;
 import net.minecraft.world.level.levelgen.structure.BoundingBox;
@@ -87,7 +97,7 @@ public final class LodTrees {
 	private final Map<CanopyKey, Canopy> canopies = new ConcurrentHashMap<>();
 	private final Set<PlacedFeature> reported = ConcurrentHashMap.newKeySet();
 
-	private enum Kind { TREE, WATER_PLANT, LAND_PLANT, GROUND, ISLAND }
+	private enum Kind { TREE, WATER_PLANT, LAND_PLANT, GROUND, ISLAND, GROUNDWORK, LANDMARK }
 
 	private record Planting(int step, int index, PlacedFeature feature, Kind kind) {
 	}
@@ -101,6 +111,7 @@ public final class LodTrees {
 				case TREE -> this.trees;
 				case WATER_PLANT -> this.waterPlants;
 				case LAND_PLANT -> this.landPlants;
+				case GROUNDWORK, LANDMARK -> this.structures;
 				case GROUND, ISLAND -> true;
 			};
 		}
@@ -144,6 +155,8 @@ public final class LodTrees {
 					: parts.stream().anyMatch(EndIslandFeature.class::isInstance) ? Kind.ISLAND
 					: parts.stream().anyMatch(LodTrees::isAquatic) ? Kind.WATER_PLANT
 					: parts.stream().anyMatch(LodTrees::isTree) ? Kind.TREE
+					: parts.stream().anyMatch(LodTrees::isGroundwork) ? Kind.GROUNDWORK
+					: isLandmark(parts, step) ? Kind.LANDMARK
 					: step == GenerationStep.Decoration.VEGETAL_DECORATION.ordinal() && parts.stream().anyMatch(LodTrees::isLandPlant) ? Kind.LAND_PLANT
 					: null;
 				if (kind != null) {
@@ -151,6 +164,18 @@ public final class LodTrees {
 				}
 			}
 		}
+	}
+
+	/** Lava pools, boulders and icebergs, which are there before anything gets built on them. */
+	private static boolean isGroundwork(final Feature feature) {
+		return feature instanceof LakeFeature || feature instanceof BlockBlobFeature || feature instanceof IcebergFeature || feature instanceof BlueIceFeature;
+	}
+
+	/** Desert wells, ice spikes, and the pillars and gateways of the End. shortcut: springs are left out because LODs have no flowing water, upgrade if waterfalls are missed. */
+	private static boolean isLandmark(final List<Feature> parts, final int step) {
+		return parts.stream().anyMatch(feature -> feature instanceof SpikeFeature || feature instanceof EndSpikeFeature || feature instanceof EndGatewayFeature
+			// In other steps these are fossils, deep under the ground.
+			|| feature instanceof TemplateFeature && step == GenerationStep.Decoration.SURFACE_STRUCTURES.ordinal());
 	}
 
 	private static boolean isTree(final Feature feature) {
@@ -184,6 +209,10 @@ public final class LodTrees {
 
 	public static ChunkGenerator generatorOf(final WorldGenLevel level) {
 		return ((TreeLevel)level).generator();
+	}
+
+	public static StructureTemplateManager templatesOf(final WorldGenLevel level) {
+		return ((TreeLevel)level).templates();
 	}
 
 	public static boolean isBuildingStructures() {
@@ -271,8 +300,9 @@ public final class LodTrees {
 		if (step == MAX_STEP) {
 			return new Growth(this.crowns(level, biomes, starts, originX, originZ), new Long2ObjectOpenHashMap<>());
 		}
+		this.plant(level, biomes, originX - 16 >> 4, originZ - 16 >> 4, originX + span >> 4, originZ + span >> 4, EnumSet.of(Kind.GROUNDWORK));
 		this.build(level, starts, originX - 16 >> 4, originZ - 16 >> 4, originX + span >> 4, originZ + span >> 4);
-		this.plant(level, biomes, originX - 16 >> 4, originZ - 16 >> 4, originX + span >> 4, originZ + span >> 4, step <= MAX_PLANT_STEP);
+		this.plant(level, biomes, originX - 16 >> 4, originZ - 16 >> 4, originX + span >> 4, originZ + span >> 4, step <= MAX_PLANT_STEP ? EnumSet.complementOf(EnumSet.of(Kind.GROUNDWORK)) : EnumSet.of(Kind.TREE, Kind.ISLAND, Kind.LANDMARK));
 		Long2ObjectOpenHashMap<BlockState> models = new Long2ObjectOpenHashMap<>();
 		if (level.blocks.isEmpty()) {
 			return new Growth(null, models);
@@ -332,8 +362,9 @@ public final class LodTrees {
 		Building[] buildings = new Building[cells];
 		int lastChunk = originX + LodSampler.CELLS * MAX_STEP >> 4;
 		for (int chunkX = originX - 16 >> 4; chunkX <= lastChunk; chunkX++) {
+			this.plant(level, biomes, chunkX, originZ - 16 >> 4, chunkX, originZ + LodSampler.CELLS * MAX_STEP >> 4, EnumSet.of(Kind.GROUNDWORK));
 			this.build(level, starts, chunkX, originZ - 16 >> 4, chunkX, originZ + LodSampler.CELLS * MAX_STEP >> 4);
-			this.plant(level, biomes, chunkX, originZ - 16 >> 4, chunkX, originZ + LodSampler.CELLS * MAX_STEP >> 4, false);
+			this.plant(level, biomes, chunkX, originZ - 16 >> 4, chunkX, originZ + LodSampler.CELLS * MAX_STEP >> 4, EnumSet.of(Kind.TREE, Kind.ISLAND, Kind.LANDMARK));
 			level.blocks.long2ObjectEntrySet().fastForEach(entry -> {
 				int blockX = BlockPos.getX(entry.getLongKey()) - originX + MAX_STEP;
 				int blockZ = BlockPos.getZ(entry.getLongKey()) - originZ + MAX_STEP;
@@ -427,9 +458,9 @@ public final class LodTrees {
 	}
 
 	private void plant(
-		final TreeLevel level, final Set<Holder<Biome>> biomes, final int minChunkX, final int minChunkZ, final int maxChunkX, final int maxChunkZ, final boolean small
+		final TreeLevel level, final Set<Holder<Biome>> biomes, final int minChunkX, final int minChunkZ, final int maxChunkX, final int maxChunkZ, final Set<Kind> kinds
 	) {
-		List<Planting> local = this.plantings.stream().filter(planting -> (small || planting.kind == Kind.TREE || planting.kind == Kind.ISLAND) && this.contents.has(planting.kind) && biomes.stream().anyMatch(biome -> this.grows(biome, planting))).toList();
+		List<Planting> local = this.plantings.stream().filter(planting -> kinds.contains(planting.kind) && this.contents.has(planting.kind) && biomes.stream().anyMatch(biome -> this.grows(biome, planting))).toList();
 		if (local.isEmpty()) {
 			return;
 		}
@@ -441,6 +472,10 @@ public final class LodTrees {
 				long decorationSeed = random.setDecorationSeed(this.seed, origin.getX(), origin.getZ());
 				for (Planting planting : local) {
 					random.setFeatureSeed(decorationSeed, planting.index, planting.step);
+					level.landmark = planting.kind == Kind.LANDMARK;
+					level.groundwork = planting.kind == Kind.GROUNDWORK;
+					// Keeps the crystals on the pillars of the End out of the real world.
+					LodStructures.BUILDING.set(level.landmark);
 					try {
 						placer.placeWithBiomeCheck(planting.feature, random, origin);
 					} catch (RuntimeException e) {
@@ -449,6 +484,9 @@ public final class LodTrees {
 						if (this.reported.add(planting.feature)) {
 							LOGGER.warn("LODs may miss some trees of {}", planting.feature.feature().getRegisteredName(), e);
 						}
+					} finally {
+						level.landmark = level.groundwork = false;
+						LodStructures.BUILDING.set(false);
 					}
 				}
 			}
@@ -476,7 +514,7 @@ public final class LodTrees {
 		Arrays.fill(heights, ground);
 		Arrays.fill(surface, key.surface);
 		TreeLevel level = this.level(heights, dry, surface, size, 0, 0, 1, Integer.MIN_VALUE, key.surface, (x, y, z) -> key.biome);
-		this.plant(level, Set.of(key.biome), 0, 0, chunks - 1, chunks - 1, false);
+		this.plant(level, Set.of(key.biome), 0, 0, chunks - 1, chunks - 1, EnumSet.of(Kind.TREE, Kind.ISLAND));
 
 		int[] tops = new int[size * size];
 		BlockState[] states = new BlockState[size * size];
