@@ -1,5 +1,7 @@
 ## This is Varmax SpeedGen.
-
+<p align="center">
+  <img src="common/src/main/resources/assets/varmax_speedgen/icon.png" width="128" alt="VarMax SpeedGen icon">
+</p>
 *Warning: This is currently a beta, and WILL have bugs. Don't expect a flawless experience*
 
 **Here are some cool things to know about Varmax in its current state:**
