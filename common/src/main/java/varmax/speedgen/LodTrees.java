@@ -8,6 +8,7 @@ import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -42,6 +43,7 @@ import net.minecraft.world.level.levelgen.feature.BambooFeature;
 import net.minecraft.world.level.levelgen.feature.BlockColumnFeature;
 import net.minecraft.world.level.levelgen.feature.DiskFeature;
 import net.minecraft.world.level.levelgen.feature.ChorusPlantFeature;
+import net.minecraft.world.level.levelgen.feature.EndIslandFeature;
 import net.minecraft.world.level.levelgen.feature.Feature;
 import net.minecraft.world.level.levelgen.feature.FallenTreeFeature;
 import net.minecraft.world.level.levelgen.feature.SimpleBlockFeature;
@@ -50,7 +52,10 @@ import net.minecraft.world.level.levelgen.feature.VinesFeature;
 import net.minecraft.world.level.levelgen.feature.stateproviders.BlockStateProvider;
 import net.minecraft.world.level.levelgen.placement.FeaturePlacer;
 import net.minecraft.world.level.levelgen.placement.PlacedFeature;
+import net.minecraft.world.level.levelgen.structure.BoundingBox;
+import net.minecraft.world.level.levelgen.structure.StructurePiece;
 import net.minecraft.world.level.levelgen.structure.StructureStart;
+import net.minecraft.world.level.levelgen.structure.structures.EndCityStructure;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 
@@ -58,6 +63,10 @@ import org.slf4j.Logger;
 public final class LodTrees {
 	/** Largest cell size that gets every tree where it really grows; coarser tiles use {@link #canopy}. */
 	static final int MAX_STEP = 8;
+	/** End cities stand out against nothing but sky, so they stay visible for longer, see {@link #outlines}. */
+	private static final int MAX_CITY_STEP = 32;
+	/** Bridges are thinner than this, and would look as wide as towers in coarse cells. */
+	private static final int MIN_OUTLINE = 6;
 	/** Cells this wide get typical crowns of their biome, anything coarser only blends in their colour and height. */
 	static final int CROWN_STEP = 16;
 	/** Largest cell size that gets grass, kelp, stairs and other blocks that are not cubes. shortcut: beyond that plants are left out, upgrade if meadows or reefs visibly end. */
@@ -73,11 +82,12 @@ public final class LodTrees {
 	private final DimensionType dimension;
 	private final Contents contents;
 	private final @Nullable LodStructures structures;
+	private final boolean end;
 	private final List<Planting> plantings = new ArrayList<>();
 	private final Map<CanopyKey, Canopy> canopies = new ConcurrentHashMap<>();
 	private final Set<PlacedFeature> reported = ConcurrentHashMap.newKeySet();
 
-	private enum Kind { TREE, WATER_PLANT, LAND_PLANT, GROUND }
+	private enum Kind { TREE, WATER_PLANT, LAND_PLANT, GROUND, ISLAND }
 
 	private record Planting(int step, int index, PlacedFeature feature, Kind kind) {
 	}
@@ -91,7 +101,7 @@ public final class LodTrees {
 				case TREE -> this.trees;
 				case WATER_PLANT -> this.waterPlants;
 				case LAND_PLANT -> this.landPlants;
-				case GROUND -> true;
+				case GROUND, ISLAND -> true;
 			};
 		}
 	}
@@ -116,6 +126,7 @@ public final class LodTrees {
 		final Contents contents, final LodSampler sampler
 	) {
 		this.contents = contents;
+		this.end = sampler.isEnd();
 		this.structures = contents.structures && source != null ? new LodStructures(source, dimension, sampler) : null;
 		this.generator = generator;
 		this.seed = seed;
@@ -130,6 +141,7 @@ public final class LodTrees {
 			for (int index = 0; index < features.size(); index++) {
 				List<Feature> parts = features.get(index).getFeatures().map(Holder::value).toList();
 				Kind kind = parts.stream().anyMatch(DiskFeature.class::isInstance) ? Kind.GROUND
+					: parts.stream().anyMatch(EndIslandFeature.class::isInstance) ? Kind.ISLAND
 					: parts.stream().anyMatch(LodTrees::isAquatic) ? Kind.WATER_PLANT
 					: parts.stream().anyMatch(LodTrees::isTree) ? Kind.TREE
 					: step == GenerationStep.Decoration.VEGETAL_DECORATION.ordinal() && parts.stream().anyMatch(LodTrees::isLandPlant) ? Kind.LAND_PLANT
@@ -209,7 +221,49 @@ public final class LodTrees {
 	/** The structures on and around a tile. */
 	List<StructureStart> structures(final int originX, final int originZ, final int step) {
 		int span = LodSampler.CELLS * step;
-		return this.structures == null || step > MAX_STEP ? List.of() : this.structures.near(originX - 16, originZ - 16, originX + span + 15, originZ + span + 15);
+		return this.structures == null || step > (this.end ? MAX_CITY_STEP : MAX_STEP) ? List.of() : this.structures.near(originX - 16, originZ - 16, originX + span + 15, originZ + span + 15);
+	}
+
+	/** The boxes around the parts of buildings, moved to whole cells. */
+	static Run[] @Nullable [] outlines(final List<StructureStart> starts, final int originX, final int originZ, final int step) {
+		Run[][] result = new Run[LodMesher.SIZE * LodMesher.SIZE][];
+		for (StructureStart start : starts) {
+			for (StructurePiece piece : start.getStructure() instanceof EndCityStructure ? start.getPieces() : List.<StructurePiece>of()) {
+				BoundingBox box = piece.getBoundingBox();
+				if (Math.min(box.getXSpan(), box.getZSpan()) < MIN_OUTLINE) {
+					continue;
+				}
+				int countX = Math.max(1, Math.round(box.getXSpan() / (float)step));
+				int countZ = Math.max(1, Math.round(box.getZSpan() / (float)step));
+				int firstX = Math.round((box.minX() + box.getXSpan() / 2.0F - originX) / step - countX / 2.0F) + 1;
+				int firstZ = Math.round((box.minZ() + box.getZSpan() / 2.0F - originZ) / step - countZ / 2.0F) + 1;
+				for (int x = Math.max(0, firstX); x < Math.min(LodMesher.SIZE, firstX + countX); x++) {
+					for (int z = Math.max(0, firstZ); z < Math.min(LodMesher.SIZE, firstZ + countZ); z++) {
+						int cell = x * LodMesher.SIZE + z;
+						result[cell] = join(result[cell], box.minY(), box.maxY() + 1);
+					}
+				}
+			}
+		}
+		return result;
+	}
+
+	/** Adds a run of purpur to others, which become one where they touch. */
+	private static Run[] join(final Run @Nullable [] runs, final int bottom, final int top) {
+		List<Run> result = new ArrayList<>();
+		int from = bottom;
+		int to = top;
+		for (Run run : runs == null ? new Run[0] : runs) {
+			if (run.top() < from || run.bottom() > to) {
+				result.add(run);
+			} else {
+				from = Math.min(from, run.bottom());
+				to = Math.max(to, run.top());
+			}
+		}
+		result.add(new Run(from, to, Blocks.PURPUR_BLOCK.defaultBlockState()));
+		result.sort(Comparator.comparingInt(Run::bottom));
+		return result.toArray(Run[]::new);
 	}
 
 	Growth grow(final TreeLevel level, final Set<Holder<Biome>> biomes, final List<StructureStart> starts, final int originX, final int originZ, final int step) {
@@ -375,7 +429,7 @@ public final class LodTrees {
 	private void plant(
 		final TreeLevel level, final Set<Holder<Biome>> biomes, final int minChunkX, final int minChunkZ, final int maxChunkX, final int maxChunkZ, final boolean small
 	) {
-		List<Planting> local = this.plantings.stream().filter(planting -> (small || planting.kind == Kind.TREE) && this.contents.has(planting.kind) && biomes.stream().anyMatch(biome -> this.grows(biome, planting))).toList();
+		List<Planting> local = this.plantings.stream().filter(planting -> (small || planting.kind == Kind.TREE || planting.kind == Kind.ISLAND) && this.contents.has(planting.kind) && biomes.stream().anyMatch(biome -> this.grows(biome, planting))).toList();
 		if (local.isEmpty()) {
 			return;
 		}

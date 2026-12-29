@@ -8,6 +8,8 @@
 // One byte per chunk column, wrapping every 128 chunks: how far its real terrain has taken over from LODs.
 layout(std140) uniform LodMask {
     uvec4 Chunks[1024];
+    // For real chunks, see ShaderManagerMixin.
+    ivec4 Camera;
 };
 
 uniform sampler2D Sampler0;

@@ -58,10 +58,12 @@ final class LodMesher {
 	private static final int OCCLUSION = 30;
 	static final int MODEL = 6;
 	static final int BLENDED = 7;
+	/** What real caves beside a tile end at, see {@link #emitInside}. */
+	static final int INSIDE = 8;
 	/** Tiles are cut into this many parts along each side, and quads sorted by direction, plants and blended faces last, and then by part. What is out of sight can be skipped, and the rest needs few draws. */
 	static final int PARTS = 4;
 	private static final int PART = CELLS / PARTS;
-	static final int SLOTS = (BLENDED + 1) * PARTS * PARTS;
+	static final int SLOTS = (INSIDE + 1) * PARTS * PARTS;
 	/** Along each side, how many squares of ground tell what is hidden behind them. */
 	static final int SQUARES = 8;
 	/** Opacity of the vanilla water texture. */
@@ -91,6 +93,8 @@ final class LodMesher {
 	private final BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
 	private final Map<Strip, int[]> rows = new HashMap<>();
 	private final Map<Strip, int[]> bands = new HashMap<>();
+	/** Like {@link #bands}, for {@link #emitInside}. */
+	private final Map<Strip, int[]> inside = new HashMap<>();
 	private @Nullable LodLight light;
 	/** Trees and overhanging rock by column, or null if there are none. */
 	private final LodTrees.Run[] @Nullable [] runs;
@@ -111,8 +115,8 @@ final class LodMesher {
 		private int count;
 	}
 
-	/** {@code quads} is native memory that whoever takes the mesh has to free. Slot s is the quads from {@code starts[s]} to {@code starts[s + 1]}, see {@link #slot}. Parts reach from {@code low} to {@code high}, and squares are solid up to {@code solid}. */
-	record Mesh(@Nullable ByteBuffer quads, int[] starts, int[] low, int[] high, int[] solid) {
+	/** {@code quads} is native memory that whoever takes the mesh has to free. Slot s is the quads from {@code starts[s]} to {@code starts[s + 1]}, see {@link #slot}. Parts reach from {@code low} to {@code high}, and squares are solid up to {@code solid} and have nothing above {@code peaks}. */
+	record Mesh(@Nullable ByteBuffer quads, int[] starts, int[] low, int[] high, int[] solid, int[] peaks) {
 		int minY() {
 			return Arrays.stream(this.low).min().getAsInt();
 		}
@@ -143,7 +147,7 @@ final class LodMesher {
 		this.step = step;
 		this.near = step <= NEAR_STEP;
 		this.scratch.count = 0;
-		this.runs = step == LodTrees.CROWN_STEP || tile.growth().runs() == null && !tile.overhangs().isEmpty() ? new LodTrees.Run[SIZE * SIZE][] : tile.growth().runs();
+		this.runs = tile.growth().runs() == null && (step == LodTrees.CROWN_STEP || !tile.overhangs().isEmpty()) ? new LodTrees.Run[SIZE * SIZE][] : tile.growth().runs();
 	}
 
 	static Mesh build(final LodSampler.Tile tile, final LodSampler sampler, final LodMaterials materials, final int originX, final int originZ, final int step) {
@@ -164,7 +168,7 @@ final class LodMesher {
 			if (!sea) {
 				Arrays.fill(mesher.water, LodSampler.NO_GROUND);
 			}
-			mesher.light = new LodLight(mesher.top, mesher.runs, mesher.water, step);
+			mesher.light = new LodLight(mesher.top, mesher.runs, mesher.water, step, !sampler.isEnd());
 			mesher.emitModels();
 		}
 		for (int x = 0; x < CELLS; x++) {
@@ -176,6 +180,7 @@ final class LodMesher {
 			mesher.rows.clear();
 		}
 		mesher.bands.forEach(mesher::quad);
+		mesher.inside.forEach(mesher::insideQuad);
 		int[] starts = new int[SLOTS + 1];
 		Scratch scratch = mesher.scratch;
 		for (int i = 0; i < scratch.count; i++) {
@@ -186,10 +191,13 @@ final class LodMesher {
 		}
 		int[] solid = new int[SQUARES * SQUARES];
 		Arrays.fill(solid, Integer.MAX_VALUE);
+		int[] peaks = new int[SQUARES * SQUARES];
+		Arrays.fill(peaks, LodSampler.NO_GROUND);
 		for (int x = 0; x < CELLS; x++) {
 			for (int z = 0; z < CELLS; z++) {
 				int square = x * SQUARES / CELLS + z * SQUARES / CELLS * SQUARES;
 				solid[square] = Math.min(solid[square], mesher.top[index(x, z)]);
+				peaks[square] = Math.max(peaks[square], Math.max(mesher.heights[index(x, z)], mesher.water[index(x, z)]));
 			}
 		}
 		// Last, so that nothing can fail and leave it behind.
@@ -201,7 +209,7 @@ final class LodMesher {
 				all.putInt(at + j * Integer.BYTES, scratch.quads[i * 4 + j]);
 			}
 		}
-		return new Mesh(all, starts, mesher.low, mesher.high, solid);
+		return new Mesh(all, starts, mesher.low, mesher.high, solid, peaks);
 	}
 
 	private static int index(final int x, final int z) {
@@ -246,6 +254,11 @@ final class LodMesher {
 			ground = overhang.floor();
 			water = this.water[index] = overhang.water();
 			this.runs[index] = stack(overhang.rock(), this.runs[index]);
+			if (ground == LodSampler.NO_GROUND) {
+				// shortcut: chorus is left out from cells of 16 blocks on, upgrade if its end shows.
+				this.top[index] = LodSampler.NO_GROUND;
+				return;
+			}
 		}
 		Holder<Biome> biomeHolder = this.tile.biomes()[column];
 		Biome biome = biomeHolder.value();
@@ -385,6 +398,9 @@ final class LodMesher {
 				// Finer water next door is see-through; without a wall down to the sea floor, sky would show below this tile.
 				bottom = Math.min(bottom, this.seaFloor[index] - this.step * 2);
 			}
+			if (this.step == 1 && (along & 15) == (direction == NORTH || direction == WEST ? 0 : 15) && this.sampler.hasFloor()) {
+				this.emitInside(direction, x, z, index, bottom);
+			}
 			if (bottom < top && !this.near && this.waterLook[index] != 0L) {
 				// Hidden behind the surface next door except for the odd pixel along its edge, which must not be darker than the surface.
 				this.extend(new Strip(direction, along, bottom, top, seaWallLook(this.waterLook[index], direction), this.even(FULL_BRIGHT)), direction <= SOUTH ? x : z);
@@ -412,6 +428,57 @@ final class LodMesher {
 		// A coarser tile may sit next door with slightly different heights; a skirt hides the crack.
 		boolean flat = bottom == this.top[index] && this.topLook[index] == this.topLook[neighbor];
 		return tileEdge && !flat ? Math.min(bottom, this.top[index]) - Math.min(this.step * 2, 64) : bottom;
+	}
+
+	/**
+	 * Where a column and the one in the next chunk are both solid, down to the bottom of the world. A real chunk there may have caves that lead under this one, where LODs are filled: without a wall one would look through into the sky.
+	 * Only drawn beside real chunks, as other LODs know where their neighbours are hollow. {@code bottom} is how far down the ground has a side already.
+	 */
+	private void emitInside(final int direction, final int x, final int z, final int index, final int bottom) {
+		int neighbor = index + NEIGHBOR[direction];
+		int top = this.top[index];
+		// Not up to the surface: quads are drawn a little larger, and the dark edge would show there.
+		this.inside(direction, x, z, this.sampler.minY(), Math.min(top - 1, bottom));
+		if (atEdge(direction, x, z)) {
+			// Sides there are drawn whole.
+			return;
+		}
+		int rocks = this.rocks(neighbor);
+		for (int i = 0; i < rocks; i++) {
+			LodTrees.Run rock = this.runs[neighbor][i];
+			this.inside(direction, x, z, Math.max(bottom, rock.bottom()), Math.min(top - 1, rock.top()));
+		}
+		int own = this.rocks(index);
+		for (int i = 0; i < own; i++) {
+			LodTrees.Run run = this.runs[index][i];
+			this.inside(direction, x, z, run.bottom(), Math.min(run.top() - 1, this.top[neighbor]));
+			for (int j = 0; j < rocks; j++) {
+				LodTrees.Run rock = this.runs[neighbor][j];
+				this.inside(direction, x, z, Math.max(Math.max(run.bottom(), rock.bottom()), this.top[neighbor]), Math.min(run.top() - 1, rock.top()));
+			}
+		}
+	}
+
+	private void inside(final int direction, final int x, final int z, final int from, final int to) {
+		if (from < to) {
+			this.extendInside(new Strip(direction, direction <= SOUTH ? z : x, from, to, this.look(STONE, Direction.NORTH, 1.0F), DARK), direction <= SOUTH ? x : z);
+		}
+	}
+
+	private void extendInside(final Strip key, final int position) {
+		int[] band = this.inside.get(key);
+		if (band != null && band[1] == position && position % PART != 0) {
+			band[1]++;
+			return;
+		}
+		if (band != null) {
+			this.insideQuad(key, band);
+		}
+		this.inside.put(key, new int[]{position, position + 1});
+	}
+
+	private void insideQuad(final Strip strip, final int[] band) {
+		this.quad(strip, band, INSIDE);
 	}
 
 	/** How deep caves next to a cell could be, or the highest number if there are none nearby. */
@@ -611,7 +678,7 @@ final class LodMesher {
 				int topShade = Math.round((this.light.flat(x, top - 1, z) & 0xFF) * quad.shade());
 				this.write(
 					blockX | blockZ << 8 | shiftX << 16 | shiftZ << 21 | MODEL << 28, y, top, pack(tint, quad.id()),
-					quad.shades(bottomShade, topShade)
+					quad.shades(bottomShade, topShade), MODEL
 				);
 			}
 		}
@@ -692,6 +759,10 @@ final class LodMesher {
 	}
 
 	private void quad(final Strip strip, final int[] band) {
+		this.quad(strip, band, (strip.look & TRANSLUCENT) != 0L ? BLENDED : strip.direction);
+	}
+
+	private void quad(final Strip strip, final int[] band, final int group) {
 		int length = band[1] - band[0];
 		int across = strip.to - strip.from;
 		int shape = switch (strip.direction) {
@@ -700,12 +771,11 @@ final class LodMesher {
 			default -> strip.plane | band[0] << 7 | 1 << 14 | length << 21;
 		};
 		boolean flat = strip.direction == UP || strip.direction == DOWN;
-		this.write(shape | strip.direction << 28, flat ? strip.plane : strip.from, flat ? strip.plane : strip.to, strip.look, strip.shades);
+		this.write(shape | strip.direction << 28, flat ? strip.plane : strip.from, flat ? strip.plane : strip.to, strip.look, strip.shades, group);
 	}
 
 	/** Heights fit 12 bits: dimensions reach from -2032 to 2031. */
-	private void write(final int shape, final int bottom, final int top, final long look, final int shades) {
-		int group = (look & TRANSLUCENT) != 0L ? BLENDED : shape >>> 28;
+	private void write(final int shape, final int bottom, final int top, final long look, final int shades, final int group) {
 		int part = group == MODEL
 			? (shape & 0xFF) / (PART * this.step) + (shape >> 8 & 0xFF) / (PART * this.step) * PARTS
 			: (shape & 0x7F) / PART + (shape >> 7 & 0x7F) / PART * PARTS;
@@ -724,6 +794,10 @@ final class LodMesher {
 		target[at + 1] = Math.max(bottom, -2048) & 0xFFF | (top & 0xFFF) << 12 | shades << 24;
 		target[at + 2] = (int)look & 0xFFFFFF | (shades >> 8 & 0xFF) << 24;
 		target[at + 3] = (int)(look >>> 32) & 0xFFFF | shades >>> 16 << 16;
+		if (group == INSIDE) {
+			// Never more than what shows of the ground above it.
+			return;
+		}
 		this.low[part] = Math.min(this.low[part], bottom);
 		this.high[part] = Math.max(this.high[part], top);
 	}

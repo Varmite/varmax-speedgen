@@ -431,4 +431,99 @@ public final class TreeCheck {
 			name, real.size(), grown.size(), both.size(), columns, grownColumns.size(), realColumns.size(), groundErrors, biomeErrors);
 		return new int[]{real.size(), both.size()};
 	}
+
+	/** Places in long caves around the origin, with the direction to look in. */
+	public static List<int[]> findCaves(final ServerLevel level) {
+		List<int[]> caves = new ArrayList<>();
+		BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+		for (int x = -96; x <= 96 && caves.size() < 6; x += 8) {
+			for (int z = -96; z <= 96 && caves.size() < 6; z += 8) {
+				search:
+				for (int y = -48; y <= 24; y += 4) {
+					for (int yaw = 0; yaw < 360; yaw += 90) {
+						int stepX = yaw == 90 ? -1 : yaw == 270 ? 1 : 0;
+						int stepZ = yaw == 0 ? 1 : yaw == 180 ? -1 : 0;
+						int length = 0;
+						while (length < 56 && level.getBlockState(pos.set(x + stepX * length, y + 1, z + stepZ * length)).isAir()) {
+							length++;
+						}
+						int fromX = x;
+						int fromZ = z;
+						if (length == 56 && caves.stream().allMatch(cave -> Math.abs(cave[0] - fromX) + Math.abs(cave[2] - fromZ) > 24)) {
+							caves.add(new int[]{x, y, z, yaw});
+							break search;
+						}
+					}
+				}
+			}
+		}
+		System.out.println("[speedgen] long caves: " + caves.stream().map(java.util.Arrays::toString).toList());
+		if (caves.isEmpty()) {
+			throw new AssertionError("No long caves");
+		}
+		return caves;
+	}
+
+	/** Whether islands of the End have the same top, underside and holes as real ones; returns a city to look at. */
+	public static BlockPos compareIslands(final ServerLevel level) {
+		BlockPos city = level.getChunkSource().getGenerator().findNearestMapStructure(
+			level, HolderSet.direct(level.registryAccess().lookupOrThrow(Registries.STRUCTURE).getOrThrow(BuiltinStructures.END_CITY)), new BlockPos(1200, 0, 0), 100, false
+		).getFirst();
+		for (int step : new int[]{1, 2, 4, 8}) {
+			int real = 0;
+			int lods = 0;
+			int same = 0;
+			for (int[] place : new int[][]{{1200, 0}, {city.getX() - 32, city.getZ() - 32}}) {
+				LodSampler.Tile tile = sampler(level).sample(place[0] / 8 * 8, place[1] / 8 * 8, step);
+				BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+				for (int cell = 0; cell < 4096; cell++) {
+					int x = cell / 64;
+					int z = cell % 64;
+					pos.set(place[0] / 8 * 8 + x * step, 0, place[1] / 8 * 8 + z * step);
+					if (x * step >= 128 || z * step >= 128) {
+						continue;
+					}
+					level.getChunk(pos);
+					LodSampler.Overhang island = tile.overhangs().get(tile.index(x, z));
+					for (int y = 0; y < 128; y++) {
+						int at = y;
+						boolean rock = level.getBlockState(pos.setY(y)).is(Blocks.END_STONE);
+						boolean lod = island != null && java.util.Arrays.stream(island.rock()).anyMatch(run -> run.bottom() <= at && at < run.top());
+						real += rock ? 1 : 0;
+						lods += lod ? 1 : 0;
+						same += rock && lod ? 1 : 0;
+					}
+				}
+			}
+			System.out.printf("[speedgen] islands, step %d: %d real blocks, %d in LODs, %d the same%n", step, real, lods, same);
+			if (same < 0.97 * Math.max(real, lods)) {
+				throw new AssertionError("LOD islands do not match the generated ones");
+			}
+		}
+		int real = 0;
+		int same = 0;
+		BlockPos small = level.findClosestBiome3d(holder -> holder.is(Biomes.SMALL_END_ISLANDS), new BlockPos(1200, 64, 0), 6400, 64, 64).getFirst();
+		for (int i = 0; i < 9; i++) {
+			int originX = (small.getX() >> 6) + i % 3 - 1 << 6;
+			int originZ = (small.getZ() >> 6) + i / 3 - 1 << 6;
+			LodSampler.Tile tile = sampler(level).sample(originX, originZ, 1);
+			LodTrees.Run[][] runs = tile.growth().runs();
+			for (int cell = 0; cell < 4096; cell++) {
+				LodTrees.Run[] column = runs == null ? null : runs[(cell / 64 + 1) * LodMesher.SIZE + cell % 64 + 1];
+				LodSampler.Overhang island = tile.overhangs().get(tile.index(cell / 64, cell % 64));
+				for (int y = 0; y < 128; y++) {
+					int at = y;
+					if (level.getChunk(originX + cell / 64 >> 4, originZ + cell % 64 >> 4).getBlockState(new BlockPos(originX + cell / 64, y, originZ + cell % 64)).is(Blocks.END_STONE)) {
+						real++;
+						same += java.util.stream.Stream.of(column, island == null ? null : island.rock()).filter(java.util.Objects::nonNull).flatMap(java.util.Arrays::stream).anyMatch(run -> run.bottom() <= at && at < run.top()) ? 1 : 0;
+					}
+				}
+			}
+		}
+		System.out.printf("[speedgen] small islands at %s: %d real blocks, %d the same%n", small, real, same);
+		if (real == 0 || same < 0.95 * real) {
+			throw new AssertionError("LODs miss small islands of the End");
+		}
+		return new BlockPos(city.getX(), level.getHeight(Heightmap.Types.WORLD_SURFACE, city.getX(), city.getZ()), city.getZ());
+	}
 }

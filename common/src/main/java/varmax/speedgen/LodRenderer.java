@@ -24,8 +24,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Queue;
-import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.Deque;
+import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.PriorityBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -41,7 +41,13 @@ import net.minecraft.core.SectionPos;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.util.Mth;
+import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.levelgen.Heightmap;
+import net.minecraft.world.level.ClipContext;
+import net.minecraft.world.phys.HitResult;
+import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.phys.shapes.CollisionContext;
 import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
 import org.joml.FrustumIntersection;
 import org.joml.Matrix4f;
@@ -61,7 +67,14 @@ public final class LodRenderer {
 	private static final int TOP_LEVEL = 19;
 	private static final int WORLD_LIMIT = 30_000_000;
 	private static final int MASK_CHUNKS = 128;
-	private static final int MASK_BYTES = MASK_CHUNKS * MASK_CHUNKS;
+	/** One byte per chunk, then the camera's block. */
+	private static final int MASK_BYTES = MASK_CHUNKS * MASK_CHUNKS + 16;
+	/** How far before the render distance chunks may start to dissolve back into LODs, in blocks. */
+	private static final double MAX_LEAD = 28.0;
+	/** Closer chunks replace their LODs at once, and those up to twice as far in part: up close LODs are not good enough to look at, and have no caves. */
+	private static final double NEAR_CHUNKS = 24.0;
+	/** Blocks per second; what moves the camera faster is a teleport or a change of view. */
+	private static final double MAX_SPEED = 150.0;
 	private static final int UPLOADS_PER_FRAME = 4;
 	private static final int UNUSED_FRAMES = 600;
 	private static final int UNTOUCHED = 0;
@@ -79,6 +92,10 @@ public final class LodRenderer {
 	private static final int ZOOM_FADE = 2;
 	/** Land further away than this stays as it is while zoomed in: haze hides most of it, and there is far too much. */
 	private static final double ZOOM_REACH = 10_000.0;
+	/** How many tiles one zoom keeps sharp. */
+	private static final int MAX_AIMED = 32;
+	/** Tiles this close to where the player zooms in get sharp with it, in blocks. */
+	private static final double AIM_RADIUS = 16.0;
 	/** Zoomed land can do with cells a little wider than the quality setting, as it has to be built while the player waits. */
 	private static final double ZOOM_QUALITY = 0.7;
 
@@ -128,9 +145,17 @@ public final class LodRenderer {
 	private @Nullable MappableRingBuffer mask;
 	private @Nullable GpuBuffer materials;
 	private int materialCount;
-	private long[] covered = new long[MASK_CHUNKS * MASK_CHUNKS / 64];
-	/** How far each of those has replaced its LODs, from 0 to 1. */
+	/** Chunks with real terrain on screen, and those of them that should replace their LODs. */
+	private long[] built = new long[MASK_CHUNKS * MASK_CHUNKS / 64];
+	private final long[] covered = new long[MASK_CHUNKS * MASK_CHUNKS / 64];
+	/** Blocks per second, smoothed. */
+	private Vec3 speed = Vec3.ZERO;
+	private @Nullable Vec3 lastPosition;
+	/** Whether some chunk is halfway between real terrain and LODs. */
+	private boolean dissolving;
+	/** How far each of those has replaced its LODs, from 0 to 1, and the most it may on its way out of the render distance. */
 	private final float[] takeover = new float[MASK_CHUNKS * MASK_CHUNKS];
+	private final float[] leaving = new float[MASK_CHUNKS * MASK_CHUNKS];
 	private volatile long frame;
 	/** Distance to the closest tile that is still being built. */
 	private float nearestMissing;
@@ -144,6 +169,11 @@ public final class LodRenderer {
 	private double blockPixels;
 	/** The same through a spyglass or zoom mod, or 0; only land inside {@link #view} gets sharper for it. */
 	private double zoomPixels;
+	/** While zoomed in: what the middle of the screen points at, the finest tiles there, and those it pointed at before, which stay sharp until the zoom ends. */
+	private @Nullable Vec3 aim;
+	private final List<Key> aims = new ArrayList<>();
+	private long aimSince;
+	private final List<Key> aimed = new ArrayList<>();
 	private FrustumIntersection view = new FrustumIntersection();
 	/** The first fill of a world, which goes outward at full detail. Afterwards coarser land stands in for whatever is missing. */
 	private boolean opening;
@@ -155,7 +185,7 @@ public final class LodRenderer {
 		final LodSampler sampler;
 		final LodMaterials materials = new LodMaterials();
 		final Map<Key, Tile> tiles = new HashMap<>();
-		final Queue<Tile> finished = new ConcurrentLinkedQueue<>();
+		final Deque<Tile> finished = new ConcurrentLinkedDeque<>();
 		volatile boolean closed;
 
 		World(final LodSampler sampler) {
@@ -164,7 +194,11 @@ public final class LodRenderer {
 
 		/** From a worker. */
 		void finish(final Tile tile) {
-			this.finished.add(tile);
+			if (tile.urgent > 0L) {
+				this.finished.addFirst(tile);
+			} else {
+				this.finished.add(tile);
+			}
 			if (this.closed) {
 				this.dropFinished();
 			}
@@ -219,6 +253,9 @@ public final class LodRenderer {
 		final Key key;
 		volatile long lastUsed;
 		volatile boolean queued;
+		/** What builds it, and if that comes before others because the player zooms in on it, the frame that began. */
+		@Nullable Job job;
+		volatile long urgent;
 		boolean ready;
 		LodMesher.@Nullable Mesh mesh;
 		@Nullable GpuBuffer buffer;
@@ -229,6 +266,8 @@ public final class LodRenderer {
 		/** Parts to draw this frame, one bit each, and which of them real chunks or a fade take pixels from. */
 		int parts;
 		int masked;
+		/** Parts beside real chunks, whose caves may look into them. */
+		int inside;
 
 		/** Quarters that are still fading in. */
 		int fadingIn() {
@@ -285,6 +324,17 @@ public final class LodRenderer {
 		return "%d tiles drawn, %d loaded, %d MB".formatted(this.drawn.size(), this.world.tiles.size(), bytes >> 20);
 	}
 
+	/** How many chunks are dissolving in, and how many are dissolving back into LODs, for tests. */
+	public int[] dissolving() {
+		int[] result = new int[2];
+		for (int i = 0; i < this.takeover.length; i++) {
+			if (this.takeover[i] > 0.0F && this.takeover[i] < 1.0F) {
+				result[(this.covered[i >> 6] >>> (i & 63) & 1L) != 0L ? 0 : 1]++;
+			}
+		}
+		return result;
+	}
+
 	/** True if some land the camera should see has nothing to show at all. */
 	public boolean gap() {
 		return this.gap;
@@ -296,7 +346,13 @@ public final class LodRenderer {
 		this.viewEnd = 0.0F;
 		this.opening = true;
 		Arrays.fill(this.hidden, 0L);
+		Arrays.fill(this.built, 0L);
+		Arrays.fill(this.covered, 0L);
 		Arrays.fill(this.takeover, 0.0F);
+		this.lastPosition = null;
+		this.aims.clear();
+		this.aimed.clear();
+		this.dissolving = false;
 		if (this.world != null) {
 			this.world.tiles.values().forEach(LodRenderer::free);
 			this.world.closed = true;
@@ -343,7 +399,13 @@ public final class LodRenderer {
 			return;
 		}
 
+		long now = System.nanoTime();
+		float passed = (now - this.lastFrame) / 1.0E9F;
+		// A long frame should not swallow a whole fade.
+		float seconds = Math.min(passed, 0.1F);
+		this.lastFrame = now;
 		this.frame++;
+		this.findChunks(level, camera, minecraft.options.getEffectiveRenderDistance(), this.move(camera.pos, passed, minecraft.options.getEffectiveRenderDistance()));
 		this.upload(this.world);
 		this.uploadMaterials(this.world.materials);
 		this.selectAll(this.world, camera);
@@ -352,10 +414,6 @@ public final class LodRenderer {
 			this.selectAll(this.world, camera);
 		}
 		// While a world opens, fog follows the edge of the finished land, so tiles fade in behind it instead of popping up.
-		long now = System.nanoTime();
-		// A long frame should not swallow a whole fade.
-		float seconds = Math.min((now - this.lastFrame) / 1.0E9F, 0.1F);
-		this.lastFrame = now;
 		this.reveal(seconds);
 		this.viewEnd = Math.min(Math.max(this.shown, minecraft.options.getEffectiveRenderDistance() * 16.0F), (float)limit());
 		// Nearest first, so the depth test spares the GPU from texturing what hills and trees hide.
@@ -372,7 +430,7 @@ public final class LodRenderer {
 		if (this.executor.getPoolSize() == 0) {
 			this.world.sampler.rest();
 		}
-		this.updateMask(level, camera, minecraft.options.getEffectiveRenderDistance());
+		this.updateMask(camera);
 		this.findParts(camera, chunkReach(minecraft));
 	}
 
@@ -397,15 +455,21 @@ public final class LodRenderer {
 			float eye = (float)camera.pos.y;
 			int size = key.size() / LodMesher.PARTS;
 			tile.parts = 0;
+			tile.inside = 0;
 			tile.masked = tile.settled() ? 0 : -1;
 			for (int part = 0; part < allParts; part++) {
 				int cellX = part % LodMesher.PARTS;
 				int cellZ = part / LodMesher.PARTS;
 				float x = originX + cellX * size;
 				float z = originZ + cellZ * size;
-				if (tile.fade[quarter(part)] == 0.0F
-					|| mesh.high()[part] < mesh.low()[part]
-					|| !frustum.testAab(x, mesh.low()[part] - eye, z, x + size, mesh.high()[part] - eye, z + size)) {
+				if (tile.fade[quarter(part)] == 0.0F || mesh.high()[part] < mesh.low()[part]) {
+					continue;
+				}
+				if (solid && key.level == 0 && LodHorizon.nearest(x, z, size) < reach + 16.0F && besideChunks(key.originX() + cellX * size >> 4, key.originZ() + cellZ * size >> 4, x, z, reach)
+					&& frustum.testAab(x, this.world.sampler.minY() - eye, z, x + size, mesh.high()[part] - eye, z + size)) {
+					tile.inside |= 1 << part;
+				}
+				if (!frustum.testAab(x, mesh.low()[part] - eye, z, x + size, mesh.high()[part] - eye, z + size)) {
 					continue;
 				}
 				if (LodHorizon.nearest(x, z, size) < reach) {
@@ -435,6 +499,17 @@ public final class LodRenderer {
 			}
 		}
 		this.horizon.findHidden(id -> this.drawn.get(id / allParts).parts &= ~(1 << id % allParts));
+	}
+
+	/** Whether a chunk that is not real lies beside one that is. What the mask knows is no use here: from inside a cave, Sodium does not build the surface. */
+	private static boolean besideChunks(final int chunkX, final int chunkZ, final float x, final float z, final float reach) {
+		return !isReal(chunkX, chunkZ, x, z, reach)
+			&& (isReal(chunkX - 1, chunkZ, x - 16.0F, z, reach) || isReal(chunkX + 1, chunkZ, x + 16.0F, z, reach) || isReal(chunkX, chunkZ - 1, x, z - 16.0F, reach) || isReal(chunkX, chunkZ + 1, x, z + 16.0F, reach));
+	}
+
+	/** Whether Sodium may draw a chunk, whose sections count as a block larger. */
+	private static boolean isReal(final int chunkX, final int chunkZ, final float x, final float z, final float reach) {
+		return LodHorizon.nearest(x - 1.0F, z - 1.0F, 18) < reach - 2.0F && Minecraft.getInstance().level.getChunkSource().hasChunk(chunkX, chunkZ);
 	}
 
 	/** What lod.fsh would do to the pixels of a square: nothing, discard some, or discard all. */
@@ -503,7 +578,7 @@ public final class LodRenderer {
 	private void fade(final World world, final float seconds) {
 		int tenths = this.zoomPixels > 0.0 ? Math.min(ZOOM_FADE, LodOption.FADE_TENTHS.get()) : LodOption.FADE_TENTHS.get();
 		float change = tenths > 0 ? seconds * 10.0F / tenths : 1.0F;
-		this.takeOver(seconds);
+		this.takeOver(change);
 		for (Tile tile : world.tiles.values()) {
 			tile.previous = tile.quarters;
 			tile.quarters = 0;
@@ -534,10 +609,122 @@ public final class LodRenderer {
 		}
 	}
 
-	private void takeOver(final float seconds) {
-		float change = seconds / Math.max(0.001F, Minecraft.getInstance().options.chunkSectionFadeInTime().get().floatValue());
+	/** Real chunks dissolve in over their LODs, and back into them before they leave the render distance. */
+	private void takeOver(final float change) {
+		this.dissolving = false;
 		for (int i = 0; i < this.takeover.length; i++) {
-			this.takeover[i] = (this.covered[i >> 6] >>> (i & 63) & 1L) == 0L ? 0.0F : Math.min(1.0F, this.takeover[i] + change);
+			long bit = 1L << (i & 63);
+			float taken = this.takeover[i];
+			if ((this.built[i >> 6] & bit) == 0L) {
+				taken = 0.0F;
+			} else if ((this.covered[i >> 6] & bit) != 0L) {
+				taken = Math.min(1.0F, taken + change);
+			} else {
+				// Never quite 0, which means that nothing is known about the chunk and it is drawn whole.
+				taken = Math.max(0.004F, Math.min(this.leaving[i], taken - change));
+			}
+			this.takeover[i] = taken;
+			this.dissolving |= taken > 0.0F && taken < 1.0F;
+		}
+	}
+
+	/** Sodium draws chunks with {@link varmax.speedgen.mixin.SodiumPipelinesMixin another shader} while this is true, as looking at every pixel costs time. */
+	public boolean isDissolving() {
+		return this.dissolving && this.mask != null && this.active();
+	}
+
+	public GpuBuffer mask() {
+		return this.mask.currentBuffer();
+	}
+
+	/** Follows the camera's speed. Returns whether it jumped so far that the mask is about other chunks now. */
+	private boolean move(final Vec3 position, final float seconds, final int renderDistance) {
+		Vec3 last = this.lastPosition;
+		this.lastPosition = position;
+		if (last == null) {
+			this.speed = Vec3.ZERO;
+			return true;
+		}
+		Vec3 moved = position.subtract(last);
+		if (moved.length() > MAX_SPEED * Math.max(seconds, 0.001F)) {
+			if (moved.length() <= 32.0) {
+				return false;
+			}
+			this.speed = Vec3.ZERO;
+			return moved.horizontalDistance() > Math.max(4, MASK_CHUNKS - 2 * renderDistance - 2) * 16.0;
+		}
+		this.speed = this.speed.lerp(moved.scale(1.0 / Math.max(seconds, 0.001F)), Math.min(1.0, seconds * 4.0));
+		return false;
+	}
+
+	/** Whether finished LODs are on screen where a chunk is, so that it can dissolve into them. */
+	private boolean showsLods(final int chunkX, final int chunkZ) {
+		int x = chunkX * 16 + 8;
+		int z = chunkZ * 16 + 8;
+		for (Tile tile : this.drawn) {
+			int cellX = Math.floorDiv(x - tile.key.originX(), Math.max(1, tile.key.size() / 2));
+			int cellZ = Math.floorDiv(z - tile.key.originZ(), Math.max(1, tile.key.size() / 2));
+			if (cellX >= 0 && cellZ >= 0 && cellX < 2 && cellZ < 2 && tile.fade[cellX + 2 * cellZ] == 1.0F) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/** Which chunks are real, and which of them should hide their LODs. */
+	private void findChunks(final ClientLevel level, final CameraRenderState camera, final int renderDistance, final boolean jumped) {
+		boolean all = jumped || this.frame % 10 == 0;
+		long[] last = this.built;
+		this.built = new long[last.length];
+		Arrays.fill(this.covered, 0L);
+		Arrays.fill(this.hidden, 0L);
+		if (jumped) {
+			Arrays.fill(this.takeover, 0.0F);
+		}
+		double fadeSeconds = LodOption.FADE_TENTHS.get() / 10.0;
+		double reach = renderDistance * 16.0;
+		// Down there chunks are in view long before Sodium builds their surface, which is what tells that they are real.
+		boolean underground = level.getBrightness(LightLayer.SKY, BlockPos.containing(camera.pos)) == 0 && camera.pos.y < level.getHeight(Heightmap.Types.WORLD_SURFACE, Mth.floor(camera.pos.x), Mth.floor(camera.pos.z));
+		int centerX = SectionPos.blockToSectionCoord(camera.pos.x);
+		int centerZ = SectionPos.blockToSectionCoord(camera.pos.z);
+		int radius = Math.min(renderDistance, MASK_CHUNKS / 2 - 2);
+		for (int x = centerX - radius; x <= centerX + radius; x++) {
+			for (int z = centerZ - radius; z <= centerZ + radius; z++) {
+				int bit = (x & MASK_CHUNKS - 1) * MASK_CHUNKS + (z & MASK_CHUNKS - 1);
+				long flag = 1L << (bit & 63);
+				boolean known = (last[bit >> 6] & flag) != 0L && !jumped;
+				double awayX = camera.pos.x - x * 16 - 8;
+				double awayZ = camera.pos.z - z * 16 - 8;
+				double awayY = Math.max(0.0, camera.pos.y - level.getHeight(Heightmap.Types.WORLD_SURFACE, x * 16 + 8, z * 16 + 8));
+				// Sodium draws sections until they are a block past the render distance.
+				double distance = Math.hypot(Math.max(Math.abs(awayX) - 9.0, 0.0), Math.max(Math.abs(awayZ) - 9.0, 0.0));
+				// New ones are looked for in every frame, or they would be seen whole before they dissolve in.
+				double above = Math.max(0.0, camera.pos.y - level.getChunk(x, z).getHighestSectionPosition() - 17.0);
+				if (distance >= reach
+					|| above >= reach
+					|| (all || !known) && (underground && !all || !isDrawn(level, x, z))) {
+					continue;
+				}
+				this.built[bit >> 6] |= flag;
+				// How far the player gets away from it until LODs have dissolved in.
+				double lead = Math.min(MAX_LEAD, fadeSeconds * Math.max(0.0, (awayX * this.speed.x + awayZ * this.speed.z) / Math.max(1.0, Math.hypot(awayX, awayZ))));
+				double leadY = Math.min(MAX_LEAD, fadeSeconds * Math.max(0.0, this.speed.y));
+				double left = Math.min((reach - distance) / Math.max(lead, 0.01), (reach - above) / Math.max(leadY, 0.01));
+				if (left >= 1.0 || (this.takeover[bit] == 1.0F || !known) && !this.showsLods(x, z)) {
+					this.covered[bit >> 6] |= flag;
+					if (!known && this.takeover[bit] == 0.0F && (underground || !this.showsLods(x, z))) {
+						this.takeover[bit] = 1.0F;
+					}
+					// Finished by the time the player gets there, however long the fade.
+					this.takeover[bit] = Math.max(this.takeover[bit], (float)Math.clamp(2.0 - distance / NEAR_CHUNKS, 0.0, 1.0));
+				} else {
+					this.leaving[bit] = (float)left;
+				}
+				// Sea floors and pits lie deeper than the surface, and need LODs earlier.
+				if (this.takeover[bit] == 1.0F && distance < reach - 32.0 - lead && awayY < reach - 64.0 - leadY) {
+					this.hidden[bit >> 6] |= flag;
+				}
+			}
 		}
 	}
 
@@ -585,7 +772,7 @@ public final class LodRenderer {
 			if (mesh != null && mesh.count() > 0) {
 				tile.buffer = RenderSystem.getDevice().createBuffer(() -> "SpeedGen LOD tile", GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER, mesh.quads());
 				MemoryUtil.memFree(mesh.quads());
-				tile.mesh = new LodMesher.Mesh(null, mesh.starts(), mesh.low(), mesh.high(), mesh.solid());
+				tile.mesh = new LodMesher.Mesh(null, mesh.starts(), mesh.low(), mesh.high(), mesh.solid(), mesh.peaks());
 				RenderSystem.getSequentialBuffer(PrimitiveTopology.QUADS).requestIndexCount(mesh.count() * 6);
 			}
 			tile.ready = true;
@@ -615,15 +802,130 @@ public final class LodRenderer {
 	private Tile request(final World world, final Key key, final CameraRenderState camera) {
 		Tile tile = world.tiles.computeIfAbsent(key, Tile::new);
 		tile.lastUsed = this.frame;
+		long urgent = contains(this.aims, key) ? this.aimSince : 0L;
+		if (!tile.ready && tile.queued && urgent > tile.urgent) {
+			tile.urgent = urgent;
+			// Otherwise a worker has it already, and may just have changed this itself.
+			if (this.executor.getQueue().remove(tile.job)) {
+				tile.queued = false;
+			}
+		}
 		if (!tile.ready && !tile.queued) {
 			tile.queued = true;
+			tile.urgent = urgent;
 			// Coarse tiles come first once the world is open, so there is always something to sharpen.
 			double distance = distance(key, camera);
 			// While zoomed in, what the player looks at sharpens first.
 			double centered = this.zoomPixels > 0.0 ? 1.0 + 8.0 * offCenter(key, camera) : 1.0;
-			this.executor.execute(new Job(world, tile, this.opening ? distance : distance / key.size() * centered));
+			// The latest first, and of those the finest: it takes longest, and together with the few coarser ones it lies in it can be shown.
+			tile.job = new Job(world, tile, urgent > 0L ? key.level - (urgent + 1.0) * (TOP_LEVEL + 1) : this.opening ? distance : distance / key.size() * centered);
+			this.executor.execute(tile.job);
 		}
 		return tile;
+	}
+
+	/** Whether one of these finest tiles is this one or lies in it. */
+	private static boolean contains(final List<Key> finest, final Key key) {
+		for (int i = 0; i < finest.size(); i++) {
+			if (finest.get(i).x >> key.level == key.x && finest.get(i).z >> key.level == key.z) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/** Follows the middle of the screen to the land it shows while zoomed in. */
+	private void takeAim(final World world, final CameraRenderState camera) {
+		List<Key> last = List.copyOf(this.aims);
+		this.aims.clear();
+		this.aim = this.zoomPixels > 0.0 && !this.opening ? this.hit(camera) : null;
+		if (this.zoomPixels == 0.0) {
+			this.aimed.clear();
+			return;
+		}
+		for (Key key : last) {
+			// Only what got finished, or sweeping over the land would leave a trail of work.
+			Tile tile = world.tiles.get(key);
+			if (tile != null && tile.ready && !this.aimed.contains(key)) {
+				this.aimed.add(key);
+				if (this.aimed.size() > MAX_AIMED) {
+					this.aimed.removeFirst();
+				}
+			}
+		}
+		if (this.aim == null) {
+			return;
+		}
+		int size = LodSampler.CELLS;
+		for (int x = Math.floorDiv(Mth.floor(this.aim.x - AIM_RADIUS), size); x <= Math.floorDiv(Mth.floor(this.aim.x + AIM_RADIUS), size); x++) {
+			for (int z = Math.floorDiv(Mth.floor(this.aim.z - AIM_RADIUS), size); z <= Math.floorDiv(Mth.floor(this.aim.z + AIM_RADIUS), size); z++) {
+				this.aims.add(new Key(0, x, z));
+			}
+		}
+		if (!this.aims.equals(last)) {
+			this.aimSince = this.frame;
+		}
+	}
+
+	/** Where a ray through the middle of the screen meets the LODs of the last frame, or null if that is sky or real chunks. */
+	private @Nullable Vec3 hit(final CameraRenderState camera) {
+		Vector3f forward = camera.viewRotationMatrix.invert(new Matrix4f()).transformDirection(new Vector3f(0.0F, 0.0F, -1.0F));
+		float eye = (float)camera.pos.y;
+		float nearest = Float.POSITIVE_INFINITY;
+		for (Tile tile : this.drawn) {
+			float x = (float)(tile.key.originX() - camera.pos.x);
+			float z = (float)(tile.key.originZ() - camera.pos.z);
+			float low = this.world.sampler.hasFloor() ? this.world.sampler.minY() : tile.mesh.minY();
+			if (hit(forward, x, low - eye, z, tile.key.size(), tile.mesh.maxY() - eye) >= nearest) {
+				continue;
+			}
+			int square = tile.key.size() / LodMesher.SQUARES;
+			for (int i = 0; i < tile.mesh.peaks().length; i++) {
+				int quarter = i % LodMesher.SQUARES * 2 / LodMesher.SQUARES + 2 * (i / LodMesher.SQUARES * 2 / LodMesher.SQUARES);
+				// Finer tiles have taken over the other quarters.
+				if ((tile.quarters >> quarter & 1) != 0 && tile.mesh.peaks()[i] != LodSampler.NO_GROUND) {
+					nearest = Math.min(nearest, hit(forward, x + i % LodMesher.SQUARES * square, low - eye, z + i / LodMesher.SQUARES * square, square, tile.mesh.peaks()[i] - eye));
+				}
+			}
+		}
+		if (nearest == Float.POSITIVE_INFINITY) {
+			return null;
+		}
+		Vec3 end = camera.pos.add(new Vec3(forward).scale(nearest));
+		Vec3 loaded = camera.pos.add(new Vec3(forward).scale(Math.min(nearest, Minecraft.getInstance().options.getEffectiveRenderDistance() * 16.0F + 16.0F)));
+		boolean real = this.checkedLevel.clip(new ClipContext(camera.pos, loaded, ClipContext.Block.VISUAL, ClipContext.Fluid.ANY, CollisionContext.empty())).getType() != HitResult.Type.MISS;
+		return real ? null : end;
+	}
+
+	/** How far along a ray from the origin a box starts, or infinity if it misses or starts inside. */
+	static float hit(final Vector3f ray, final float x, final float low, final float z, final float size, final float high) {
+		float enter = 0.0F;
+		float leave = Float.POSITIVE_INFINITY;
+		for (int axis = 0; axis < 3; axis++) {
+			float from = axis == 0 ? x : axis == 1 ? low : z;
+			float to = axis == 1 ? high : from + size;
+			// Division by zero gives infinities of the right sign.
+			float first = from / ray.get(axis);
+			float second = to / ray.get(axis);
+			enter = Math.max(enter, Math.min(first, second));
+			leave = Math.min(leave, Math.max(first, second));
+		}
+		return enter > 0.0F && enter < leave ? enter : Float.POSITIVE_INFINITY;
+	}
+
+	/** How wide the blocks are that the player zooms in on, or 0 if there is no land, for tests. */
+	public int aimedStep() {
+		int result = 0;
+		for (Shown entry : this.visible) {
+			Key key = entry.tile.key;
+			int half = Math.max(1, key.size() / 2);
+			int x = this.aim == null ? -1 : Math.floorDiv(Mth.floor(this.aim.x) - key.originX(), half);
+			int z = this.aim == null ? -1 : Math.floorDiv(Mth.floor(this.aim.z) - key.originZ(), half);
+			if (x >= 0 && x < 2 && z >= 0 && z < 2 && (entry.covered >> x + 2 * z & 1) == 0) {
+				result = key.step();
+			}
+		}
+		return result;
 	}
 
 	private void selectAll(final World world, final CameraRenderState camera) {
@@ -635,6 +937,7 @@ public final class LodRenderer {
 		this.blockPixels = halfHeight / Math.tan(Math.toRadians(minecraft.options.fov().get()) / 2.0);
 		double actual = halfHeight * camera.projectionMatrix.m11();
 		this.zoomPixels = actual > this.blockPixels * MIN_ZOOM ? actual * ZOOM_QUALITY : 0.0;
+		this.takeAim(world, camera);
 		// A little wider than the screen, so land is already sharp when it comes into view.
 		this.view = frustum(camera, 0.9F);
 		for (int x = -1; x <= 0; x++) {
@@ -651,7 +954,8 @@ public final class LodRenderer {
 		if (outsideWorld(key) || distance(key, camera) > limit() || this.isHidden(key, camera)) {
 			return COVERED;
 		}
-		if (key.level > 0 && (distance(key, camera) < this.splitDistance(key, this.blockPixels) || this.zoomPixels > 0.0 && this.inView(key, camera) && distance(key, camera) < Math.min(ZOOM_REACH, this.splitDistance(key, this.zoomPixels)))) {
+		boolean aimed = contains(this.aims, key) || contains(this.aimed, key);
+		if (key.level > 0 && (aimed || distance(key, camera) < this.splitDistance(key, this.blockPixels) || this.zoomPixels > 0.0 && this.inView(key, camera) && distance(key, camera) < Math.min(ZOOM_REACH, this.splitDistance(key, this.zoomPixels)))) {
 			boolean onlyZoomed = distance(key, camera) >= this.splitDistance(key, this.blockPixels);
 			int missing = COVERED;
 			int covered = 0;
@@ -659,7 +963,7 @@ public final class LodRenderer {
 			for (int i = 0; i < 4; i++) {
 				starts[i] = this.visible.size();
 				// Splitting only because of the zoom: quarters beside the screen stay with this tile.
-				if (onlyZoomed && !this.inView(key.child(i), camera)) {
+				if (onlyZoomed && !this.inView(key.child(i), camera) && !contains(this.aims, key.child(i)) && !contains(this.aimed, key.child(i))) {
 					missing = Math.min(missing, key.level - 1);
 					continue;
 				}
@@ -746,7 +1050,8 @@ public final class LodRenderer {
 		// Past the real chunks detail falls off gradually, or their edge would show; lower quality makes that band thinner.
 		double chunksEnd = Minecraft.getInstance().options.getEffectiveRenderDistance() * 16.0;
 		double band = key.level == 1 ? 16.0 : 32.0 * (1 << key.level - 1);
-		return Math.max(distance, chunksEnd + band * Math.min(1.0, (double)LodOption.PIXELS_PER_BLOCK.initial / LodOption.PIXELS_PER_BLOCK.get()));
+		// Chunks beside real ones always get the finest, as only that has walls where real caves end.
+		return Math.max(distance, chunksEnd + (key.level == 1 ? band : band * Math.min(1.0, (double)LodOption.PIXELS_PER_BLOCK.initial / LodOption.PIXELS_PER_BLOCK.get())));
 	}
 
 	/** Only the side planes plus "in front of the camera", because the far plane is meaningless here; a scale below 1 widens it. */
@@ -810,38 +1115,19 @@ public final class LodRenderer {
 		return key.originX() >= WORLD_LIMIT || key.originZ() >= WORLD_LIMIT || key.originX() + key.size() <= -WORLD_LIMIT || key.originZ() + key.size() <= -WORLD_LIMIT;
 	}
 
-	/** Marks chunks whose real terrain is on screen, so LODs fill in until Sodium has built it. */
-	private void updateMask(final ClientLevel level, final CameraRenderState camera, final int renderDistance) {
+	private void updateMask(final CameraRenderState camera) {
 		if (this.mask == null) {
 			this.mask = new MappableRingBuffer(() -> "SpeedGen LOD mask", GpuBuffer.USAGE_UNIFORM | GpuBuffer.USAGE_MAP_WRITE, MASK_BYTES);
 		} else {
 			this.mask.rotate();
 		}
-		if (this.frame % 10 == 0) {
-			Arrays.fill(this.covered, 0L);
-			Arrays.fill(this.hidden, 0L);
-			double reach = (renderDistance - 2) * 16.0;
-			int centerX = SectionPos.blockToSectionCoord(camera.pos.x);
-			int centerZ = SectionPos.blockToSectionCoord(camera.pos.z);
-			int radius = Math.min(renderDistance, MASK_CHUNKS / 2 - 2);
-			for (int x = centerX - radius; x <= centerX + radius; x++) {
-				for (int z = centerZ - radius; z <= centerZ + radius; z++) {
-					if (isDrawn(level, x, z)) {
-						int bit = (x & MASK_CHUNKS - 1) * MASK_CHUNKS + (z & MASK_CHUNKS - 1);
-						this.covered[bit >> 6] |= 1L << (bit & 63);
-						double dx = Math.max(Math.abs(camera.pos.x - x * 16 - 8) - 8, 0.0);
-						double dz = Math.max(Math.abs(camera.pos.z - z * 16 - 8) - 8, 0.0);
-						if (this.takeover[bit] == 1.0F && dx * dx + dz * dz < reach * reach && camera.pos.y - level.getHeight(Heightmap.Types.WORLD_SURFACE, x * 16 + 8, z * 16 + 8) < reach) {
-							this.hidden[bit >> 6] |= 1L << (bit & 63);
-						}
-					}
-				}
-			}
-		}
 		try (GpuBufferSlice.MappedView view = this.mask.currentBuffer().map(false, true)) {
 			for (float chunk : this.takeover) {
-				view.data().put((byte)(chunk * 255.0F));
+				// Only finished ones get the ends of the range.
+				view.data().put((byte)(chunk == 0.0F || chunk == 1.0F ? chunk * 255.0F : Math.clamp(chunk * 255.0F, 1.0F, 254.0F)));
 			}
+			int size = MASK_CHUNKS * 16 - 1;
+			view.data().putInt(Mth.floor(camera.pos.x) & size).putInt(0).putInt(Mth.floor(camera.pos.z) & size).putInt(0);
 		}
 	}
 
@@ -889,6 +1175,7 @@ public final class LodRenderer {
 		Pass pass = new Pass(renderPass, camera, modelView, haze, renderDistance, chunkReach(minecraft), new Vector2f(1.0F / atlas.getWidth(0), 1.0F / atlas.getHeight(0)));
 		// Tiles next to real chunks come first, and hide much of what is behind them.
 		this.draw(pass, 0, LodMesher.MODEL, false);
+		this.draw(pass, LodMesher.INSIDE, LodMesher.INSIDE + 1, false);
 		renderPass.setPipeline(RenderSystem.getCompiledPipeline(SOLID_PIPELINE, renderPass.activeSubpass()));
 		this.draw(pass, 0, LodMesher.MODEL, true);
 		renderPass.setPipeline(RenderSystem.getCompiledPipeline(PLANT_PIPELINE, renderPass.activeSubpass()));
@@ -907,7 +1194,7 @@ public final class LodRenderer {
 
 	private void draw(final Pass pass, final int firstGroup, final int endGroup, final boolean solid) {
 		for (Tile tile : this.drawn) {
-			int parts = tile.parts & (solid ? ~tile.masked : tile.masked);
+			int parts = firstGroup == LodMesher.INSIDE ? tile.inside : tile.parts & (solid ? ~tile.masked : tile.masked);
 			if (parts == 0) {
 				continue;
 			}
@@ -996,12 +1283,21 @@ public final class LodRenderer {
 			}
 			Key key = this.tile.key;
 			try {
-				LodSampler.Tile columns = this.world.sampler.sample(key.originX(), key.originZ(), key.step());
-				this.tile.mesh = LodMesher.build(columns, this.world.sampler, this.world.materials, key.originX(), key.originZ(), key.step());
+				this.build(key, false);
 			} catch (RuntimeException e) {
-				LOGGER.error("Could not build LOD tile {}", key, e);
+				LOGGER.error("Could not build LOD tile {}, trying without caves, plants and buildings", key, e);
+				try {
+					this.build(key, true);
+				} catch (RuntimeException again) {
+					LOGGER.error("Could not build LOD tile {} at all", key, again);
+				}
 			}
 			this.world.finish(this.tile);
+		}
+
+		private void build(final Key key, final boolean plain) {
+			LodSampler.Tile columns = this.world.sampler.sample(key.originX(), key.originZ(), key.step(), plain);
+			this.tile.mesh = LodMesher.build(columns, this.world.sampler, this.world.materials, key.originX(), key.originZ(), key.step());
 		}
 	}
 }

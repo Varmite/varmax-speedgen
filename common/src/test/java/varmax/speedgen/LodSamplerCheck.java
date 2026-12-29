@@ -28,9 +28,24 @@ public final class LodSamplerCheck {
 		var dimensions = registries.lookupOrThrow(Registries.WORLD_PRESET).getOrThrow(WorldPresets.NORMAL).value().createWorldDimensions().dimensions();
 		boolean ok = check(registries, (NoiseBasedChunkGenerator)dimensions.get(LevelStem.OVERWORLD).generator(), "overworld", LevelHeightAccessor.create(-64, 384), dimensions.get(LevelStem.OVERWORLD).type().value());
 		ok &= check(registries, (NoiseBasedChunkGenerator)dimensions.get(LevelStem.END).generator(), "end", LevelHeightAccessor.create(0, 256), dimensions.get(LevelStem.END).type().value());
+		buildOthers(registries, (NoiseBasedChunkGenerator)dimensions.get(LevelStem.OVERWORLD).generator(), dimensions.get(LevelStem.OVERWORLD).type().value());
 		if (!ok) {
 			throw new AssertionError("LOD heights do not match vanilla");
 		}
+	}
+
+	/** Land of other worlds must not throw. In the first one a tile at the start had deep water beside a cliff, which once did. */
+	private static void buildOthers(final HolderLookup.Provider registries, final NoiseBasedChunkGenerator generator, final DimensionType dimension) {
+		long start = System.nanoTime();
+		for (long seed : new long[]{3779691519590079876L, 1L, 2L, 3L}) {
+			RandomState randomState = RandomState.createForGenerator(registries.lookupOrThrow(Registries.NOISE), seed, generator, LevelHeightAccessor.create(-64, 384));
+			LodSampler sampler = new LodSampler(randomState, generator, seed, dimension, null, new LodTrees.Contents(false, false, false, false));
+			IntStream.range(0, 256).parallel().forEach(i -> {
+				int step = 1 << i / 64;
+				sampler.sample((i % 8 - 4) * 64 * step, (i / 8 % 8 - 4) * 64 * step, step);
+			});
+		}
+		System.out.printf("1024 tiles of other worlds: %.0f ms%n", (System.nanoTime() - start) / 1e6);
 	}
 
 	/** Vanilla's base columns have no carved caves and ravines, so where one opens the ground there is nothing to compare with. */

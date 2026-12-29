@@ -31,6 +31,7 @@ final class LodLight {
 	private static final float[] BRIGHTNESS = new float[FULL * 4 + 1];
 
 	private final int step;
+	private final boolean sky;
 	private final int baseY;
 	private final int height;
 	/** Both indexed by column, then height. */
@@ -52,8 +53,9 @@ final class LodLight {
 	}
 
 	/** Tops are exclusive, NO_GROUND for the void; water is the exclusive top of the sea on them, or NO_GROUND. */
-	LodLight(final int[] tops, final LodTrees.Run[][] runs, final int[] water, final int step) {
+	LodLight(final int[] tops, final LodTrees.Run[][] runs, final int[] water, final int step, final boolean sky) {
 		this.step = step;
+		this.sky = sky;
 		int low = Integer.MAX_VALUE;
 		int high = Integer.MIN_VALUE;
 		for (int column = 0; column < tops.length; column++) {
@@ -97,7 +99,7 @@ final class LodLight {
 		int level = FULL;
 		for (int y = this.height - 1; y >= 0; y--) {
 			byte kind = this.kinds[start + y];
-			level = kind == OPAQUE ? 0 : kind == OPEN && level == FULL ? FULL : Math.max(0, level - 1);
+			level = kind == OPAQUE ? 0 : !this.sky || kind == OPEN && level == FULL ? FULL : Math.max(0, level - 1);
 			this.light[start + y] = (byte)level;
 			if (level < FULL && kind != OPAQUE && dimTops[column] == 0) {
 				dimTops[column] = y + 1;

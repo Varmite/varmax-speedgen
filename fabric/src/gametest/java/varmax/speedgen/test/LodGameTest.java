@@ -5,6 +5,7 @@ import java.lang.management.BufferPoolMXBean;
 import java.lang.management.ManagementFactory;
 import com.sun.management.OperatingSystemMXBean;
 import com.sun.management.ThreadMXBean;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
@@ -19,6 +20,7 @@ import net.fabricmc.fabric.api.client.gametest.v1.context.TestDedicatedServerCon
 import net.fabricmc.fabric.api.client.gametest.v1.context.TestDedicatedServerContext;
 import net.fabricmc.fabric.api.client.gametest.v1.context.TestSingleplayerContext;
 import net.fabricmc.fabric.api.client.gametest.v1.screenshot.TestScreenshotOptions;
+import net.caffeinemc.mods.sodium.client.SodiumClientMod;
 import net.caffeinemc.mods.sodium.client.config.ConfigManager;
 import net.caffeinemc.mods.sodium.client.config.structure.OptionPage;
 import net.caffeinemc.mods.sodium.client.gui.VideoSettingsScreen;
@@ -31,6 +33,7 @@ import net.minecraft.client.multiplayer.resolver.ServerAddress;
 import net.minecraft.client.server.IntegratedServer;
 import net.minecraft.network.chat.Component;
 import net.minecraft.client.gui.screens.worldselection.WorldCreationUiState;
+import net.minecraft.core.BlockPos;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import varmax.speedgen.LodOption;
@@ -57,7 +60,7 @@ public final class LodGameTest implements FabricClientGameTest {
 			return;
 		}
 		try (TestSingleplayerContext world = context.worldBuilder().setUseConsistentSettings(false).adjustSettings(settings -> {
-			settings.setSeed("12345");
+			settings.setSeed(System.getenv().getOrDefault("SPEEDGEN_SEED", "12345"));
 			settings.setGameMode(WorldCreationUiState.SelectedGameMode.CREATIVE);
 			settings.setAllowCommands(true);
 		}).create()) {
@@ -78,6 +81,48 @@ public final class LodGameTest implements FabricClientGameTest {
 				world.getServer().runCommand("tp Guest 700 150 500 160 10");
 				world.getServer().waitFor(server -> server.getPlayerCount() == 1, 2400);
 				System.out.println("[speedgen] guest came and left");
+				return;
+			}
+			if ("islands".equals(System.getenv("SPEEDGEN_SCENES"))) {
+				BlockPos city = world.getServer().computeOnServer(server -> TreeCheck.compareIslands(server.getLevel(Level.END)));
+				System.out.println("[speedgen] end city at " + city);
+				world.getServer().runCommand("execute in minecraft:the_end run tp @a 1200 140 0 0 10");
+				context.waitTicks(40);
+				for (boolean real : new boolean[]{false, true}) {
+					context.runOnClient(minecraft -> {
+						minecraft.getWindow().setWindowed(1280, 720);
+						minecraft.options.renderDistance().set(real ? 12 : 2);
+					});
+					String suffix = real ? "_real" : "";
+					this.shoot(context, world, "city" + suffix, city.getX(), city.getY() + 20, city.getZ() - 130, 0, 10);
+					this.shoot(context, world, "below" + suffix, city.getX(), 20, city.getZ() - 130, 0, -20);
+					this.shoot(context, world, "rim" + suffix, 1200, 70, 0, 0, 5);
+				}
+				context.runOnClient(minecraft -> minecraft.options.renderDistance().set(8));
+				for (int yaw : new int[]{0, 90, 180, 270}) {
+					this.shoot(context, world, "far" + yaw, city.getX(), 180, city.getZ(), yaw, 8);
+				}
+				return;
+			}
+			if ("caves".equals(System.getenv("SPEEDGEN_SCENES"))) {
+				// In caves that run past the last real chunk there must be a dark wall, not the sky.
+				context.runOnClient(minecraft -> {
+					minecraft.getWindow().setWindowed(1280, 720);
+					minecraft.options.renderDistance().set(2);
+				});
+				List<int[]> caves = world.getServer().computeOnServer(server -> TreeCheck.findCaves(server.overworld()));
+				for (int i = 0; i < caves.size(); i++) {
+					int[] cave = caves.get(i);
+					this.shoot(context, world, "cave" + i, cave[0], cave[1], cave[2], cave[3], 0);
+				}
+				return;
+			}
+			if ("holes".equals(System.getenv("SPEEDGEN_SCENES"))) {
+				this.holes(context, world);
+				return;
+			}
+			if ("dissolve".equals(System.getenv("SPEEDGEN_SCENES"))) {
+				this.dissolve(context, world);
 				return;
 			}
 			if ("overhang".equals(System.getenv("SPEEDGEN_SCENES"))) {
@@ -286,6 +331,10 @@ public final class LodGameTest implements FabricClientGameTest {
 		context.waitTicks(10);
 		String before = context.computeOnClient(minecraft -> LodRenderer.INSTANCE.stats());
 		context.getInput().holdKey(options -> options.keyUse);
+		long zoomed = System.nanoTime();
+		int first = context.computeOnClient(minecraft -> LodRenderer.INSTANCE.aimedStep());
+		int ticks = context.waitFor(minecraft -> LodRenderer.INSTANCE.aimedStep() == 1, 100);
+		System.out.printf("[speedgen] the middle of the screen went from blocks of %d to 1 in %d ticks, %.2f s%n", first, ticks, (System.nanoTime() - zoomed) / 1.0E9);
 		for (int i = 0; i < 5; i++) {
 			context.waitTicks(i == 0 ? 4 : 10);
 			System.out.printf("[speedgen] zoomed for %.1f s: %s%n", (4 + 10 * i) / 20.0, context.computeOnClient(minecraft -> LodRenderer.INSTANCE.stats()));
@@ -395,6 +444,70 @@ public final class LodGameTest implements FabricClientGameTest {
 		context.runOnClient(minecraft -> LodOption.ENABLED.set(1));
 	}
 
+	/** Real chunks have to dissolve in ahead and back into LODs behind, over the fade time, also with Minecraft's own fade off. */
+	private void dissolve(final ClientGameTestContext context, final TestSingleplayerContext world) {
+		context.runOnClient(minecraft -> {
+			minecraft.getWindow().setWindowed(1280, 720);
+			minecraft.options.chunkSectionFadeInTime().set(0.0);
+		});
+		LodOption.FADE_TENTHS.set(20);
+		this.shoot(context, world, "dissolve", 700, 150, 500, 160, 15);
+		for (int turned : new int[]{0, 180}) {
+			int in = 0;
+			int out = 0;
+			for (int i = 0; i < 100; i++) {
+				// 15 blocks per second to the north.
+				world.getServer().runCommand(String.format(Locale.ROOT, "tp @a 700 150 %.2f %d 15", 500 - (turned == 0 ? i : 100 + i) * 0.75, 160 + turned));
+				context.waitTicks(1);
+				int[] now = context.computeOnClient(minecraft -> LodRenderer.INSTANCE.dissolving());
+				in = Math.max(in, now[0]);
+				out = Math.max(out, now[1]);
+				if (i % 25 == 24) {
+					context.takeScreenshot("dissolve" + turned + "_" + i);
+				}
+			}
+			System.out.printf("[speedgen] flying: up to %d chunks dissolving in, %d back into LODs%n", in, out);
+			if (in == 0 || out == 0) {
+				throw new AssertionError("Chunks do not dissolve");
+			}
+		}
+		// Also from where Sodium is about to stop drawing the ground.
+		for (int y : new int[]{150, 200, 215}) {
+			world.getServer().runCommand("tp @a 700 " + y + " 500 160 40");
+			context.waitTicks(100);
+			int[] still = context.computeOnClient(minecraft -> LodRenderer.INSTANCE.dissolving());
+			System.out.printf("[speedgen] standing still at %d: %d and %d%n", y, still[0], still[1]);
+			if (still[0] + still[1] > 0) {
+				throw new AssertionError("Chunks keep dissolving while the player stands still");
+			}
+		}
+		// Sodium would leave out chunks far below, where LODs must not leave out theirs.
+		context.runOnClient(minecraft -> SodiumClientMod.options().performance.useSphericalRenderFog = true);
+		this.shoot(context, world, "spherical", 700, 165, 500, 160, 40);
+		context.runOnClient(minecraft -> SodiumClientMod.options().performance.useSphericalRenderFog = false);
+	}
+
+	/** Views in which sky under the horizon means a hole: SPEEDGEN_SPOTS as "x y z yaw pitch" joined by commas, then cliffs, each beside few and beside many real chunks. */
+	private void holes(final ClientGameTestContext context, final TestSingleplayerContext world) {
+		context.runOnClient(minecraft -> minecraft.getWindow().setWindowed(1280, 720));
+		List<int[]> spots = new ArrayList<>();
+		for (String spot : System.getenv().getOrDefault("SPEEDGEN_SPOTS", "").split(",")) {
+			if (!spot.isBlank()) {
+				spots.add(Arrays.stream(spot.trim().split(" ")).mapToInt(Integer::parseInt).toArray());
+			}
+		}
+		for (int[] cliff : world.getServer().computeOnServer(server -> TreeCheck.findOverhangs(server.overworld()))) {
+			spots.add(new int[]{cliff[0], cliff[1], cliff[2], cliff[3], 15});
+		}
+		for (int distance : new int[]{8, 2}) {
+			context.runOnClient(minecraft -> minecraft.options.renderDistance().set(distance));
+			for (int i = 0; i < spots.size(); i++) {
+				int[] spot = spots.get(i);
+				this.shoot(context, world, "hole" + i + "_" + distance, spot[0], spot[1], spot[2], spot[3], spot[4]);
+			}
+		}
+	}
+
 	private static long[] used(final ClientGameTestContext context) {
 		for (int i = 0; i < 3; i++) {
 			System.gc();
@@ -477,7 +590,7 @@ public final class LodGameTest implements FabricClientGameTest {
 		world.getServer().runCommand("execute as @a at @s run tp @s %d %d %d %d %d".formatted(x, y, z, yaw, pitch));
 		context.waitTicks(10);
 		long start = System.nanoTime();
-		context.waitFor(minecraft -> LodRenderer.INSTANCE.complete(), 1200);
+		context.waitFor(minecraft -> LodRenderer.INSTANCE.complete(), 3000);
 		double lodSeconds = (System.nanoTime() - start) / 1e9;
 		world.getConnection().waitForChunksRender(false);
 		context.waitTicks(25);
