@@ -10,7 +10,6 @@ import net.minecraft.core.Holder;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.particles.ParticleOptions;
 import net.minecraft.server.MinecraftServer;
-import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.sounds.SoundEvent;
 import net.minecraft.sounds.SoundSource;
@@ -19,6 +18,7 @@ import net.minecraft.util.RandomSource;
 import net.minecraft.world.Difficulty;
 import net.minecraft.world.DifficultyInstance;
 import net.minecraft.world.attribute.EnvironmentAttributeReader;
+import net.minecraft.world.attribute.EnvironmentAttributeSystem;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.flag.FeatureFlagSet;
@@ -37,7 +37,9 @@ import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.border.WorldBorder;
 import net.minecraft.world.level.chunk.ChunkAccess;
+import net.minecraft.world.level.chunk.ChunkGenerator;
 import net.minecraft.world.level.chunk.ChunkSource;
+import net.minecraft.world.level.chunk.PalettedContainerFactory;
 import net.minecraft.world.level.chunk.ProtoChunk;
 import net.minecraft.world.level.chunk.UpgradeData;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
@@ -74,7 +76,7 @@ final class TreeLevel implements WorldGenLevel {
 	private final BlockState fluid;
 	private final BiomeResolver biomes;
 	private final long seed;
-	private final @Nullable ServerLevel level;
+	private final @Nullable LodSource source;
 	private final DimensionType dimension;
 	/** Highest placed block per block column, with and without leaves. */
 	private final int[] placed;
@@ -83,7 +85,7 @@ final class TreeLevel implements WorldGenLevel {
 
 	TreeLevel(
 		final int[] ground, final int[] water, final BlockState[] surface, final int size, final int minX, final int minZ, final int step, final int seaLevel, final BlockState fluid,
-		final BiomeResolver biomes, final long seed, final @Nullable ServerLevel level, final DimensionType dimension
+		final BiomeResolver biomes, final long seed, final @Nullable LodSource source, final DimensionType dimension
 	) {
 		this.ground = ground;
 		this.water = water;
@@ -96,7 +98,7 @@ final class TreeLevel implements WorldGenLevel {
 		this.fluid = fluid;
 		this.biomes = biomes;
 		this.seed = seed;
-		this.level = level;
+		this.source = source;
 		this.dimension = dimension;
 		this.placed = new int[size * step * size * step];
 		Arrays.fill(this.placed, Integer.MIN_VALUE);
@@ -179,10 +181,9 @@ final class TreeLevel implements WorldGenLevel {
 		int column = this.column(x, z);
 		if (column < 0 && this.building) {
 			// Structures level themselves by all the land under them, which can lie outside this area.
-			ServerChunkCache chunks = this.getLevel().getChunkSource();
 			// The generator treats every type but WORLD_SURFACE as the floor below water.
 			Heightmap.Types closest = floor ? type : Heightmap.Types.WORLD_SURFACE_WG;
-			return chunks.getGenerator().getFirstFreeHeight(x, z, closest, this.getLevel(), chunks.randomState());
+			return this.source().generator().getFirstFreeHeight(x, z, closest, this, this.source().structureState().randomState());
 		}
 		// The WG height maps are frozen before features run.
 		if (column >= 0 && type != Heightmap.Types.OCEAN_FLOOR_WG && type != Heightmap.Types.WORLD_SURFACE_WG) {
@@ -243,7 +244,7 @@ final class TreeLevel implements WorldGenLevel {
 
 	@Override
 	public RegistryAccess registryAccess() {
-		return this.getLevel().registryAccess();
+		return this.source().registries();
 	}
 
 	@Override
@@ -341,7 +342,7 @@ final class TreeLevel implements WorldGenLevel {
 	public ChunkAccess getChunk(final int chunkX, final int chunkZ, final ChunkStatus status, final boolean loadOrGenerate) {
 		// Features only leave notes for later generation steps here, which LODs do not have.
 		if (this.scratch == null) {
-			this.scratch = new ProtoChunk(new ChunkPos(chunkX, chunkZ), UpgradeData.EMPTY, this, this.getLevel().palettedContainerFactory(), null);
+			this.scratch = new ProtoChunk(new ChunkPos(chunkX, chunkZ), UpgradeData.EMPTY, this, PalettedContainerFactory.create(this.registryAccess()), null);
 		}
 		return this.scratch;
 	}
@@ -351,12 +352,21 @@ final class TreeLevel implements WorldGenLevel {
 		throw unsupported();
 	}
 
-	@Override
-	public ServerLevel getLevel() {
-		if (this.level == null) {
+	private LodSource source() {
+		if (this.source == null) {
 			throw unsupported();
 		}
-		return this.level;
+		return this.source;
+	}
+
+	ChunkGenerator generator() {
+		return this.source().generator();
+	}
+
+	/** Null on someone else's server. Vanilla only passes it on to mobs, which are never made, or is patched by a mixin. */
+	@Override
+	public @Nullable ServerLevel getLevel() {
+		return this.source().level();
 	}
 
 	@Override
@@ -377,7 +387,7 @@ final class TreeLevel implements WorldGenLevel {
 
 	@Override
 	public EnvironmentAttributeReader environmentAttributes() {
-		return this.getLevel().environmentAttributes();
+		return this.getLevel() != null ? this.getLevel().environmentAttributes() : EnvironmentAttributeSystem.builder().addConstantLayer(this.dimension.attributes()).build();
 	}
 
 	private static UnsupportedOperationException unsupported() {

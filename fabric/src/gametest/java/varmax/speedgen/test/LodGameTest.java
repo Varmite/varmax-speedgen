@@ -1,10 +1,22 @@
 package varmax.speedgen.test;
 
 import net.minecraft.world.level.Level;
+import java.lang.management.BufferPoolMXBean;
+import java.lang.management.ManagementFactory;
+import com.sun.management.OperatingSystemMXBean;
+import com.sun.management.ThreadMXBean;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
+import java.util.Properties;
+import java.util.concurrent.atomic.LongAccumulator;
+import java.util.concurrent.locks.LockSupport;
+import javax.management.JMException;
+import javax.management.ObjectName;
 import net.fabricmc.fabric.api.client.gametest.v1.FabricClientGameTest;
 import net.fabricmc.fabric.api.client.gametest.v1.context.ClientGameTestContext;
+import net.fabricmc.fabric.api.client.gametest.v1.context.TestDedicatedServerConnection;
+import net.fabricmc.fabric.api.client.gametest.v1.context.TestDedicatedServerContext;
 import net.fabricmc.fabric.api.client.gametest.v1.context.TestSingleplayerContext;
 import net.fabricmc.fabric.api.client.gametest.v1.screenshot.TestScreenshotOptions;
 import net.caffeinemc.mods.sodium.client.config.ConfigManager;
@@ -12,12 +24,20 @@ import net.caffeinemc.mods.sodium.client.config.structure.OptionPage;
 import net.caffeinemc.mods.sodium.client.gui.VideoSettingsScreen;
 import net.minecraft.client.InactivityFpsLimit;
 import net.minecraft.client.TextureFilteringMethod;
+import net.minecraft.client.gui.screens.ConnectScreen;
+import net.minecraft.client.gui.screens.TitleScreen;
+import net.minecraft.client.multiplayer.ServerData;
+import net.minecraft.client.multiplayer.resolver.ServerAddress;
+import net.minecraft.client.server.IntegratedServer;
+import net.minecraft.network.chat.Component;
 import net.minecraft.client.gui.screens.worldselection.WorldCreationUiState;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
 import varmax.speedgen.LodOption;
 import varmax.speedgen.LodRenderer;
 import varmax.speedgen.TreeCheck;
 
-/** Opens a normal world (SPEEDGEN_SCENES=wide, start, speed, zoom, chunks, village, structures, ravine, land, quality, options, close or trees for the other parts), waits for LODs to cover it and takes screenshots into build/run/clientGameTest/screenshots. */
+/** Opens a normal world (SPEEDGEN_SCENES=server, wide, start, speed, zoom, chunks, village, structures, ravine, land, quality, options, close or trees for the other parts), waits for LODs to cover it and takes screenshots into build/run/clientGameTest/screenshots. */
 public final class LodGameTest implements FabricClientGameTest {
 	@Override
 	public void runTest(final ClientGameTestContext context) {
@@ -28,6 +48,14 @@ public final class LodGameTest implements FabricClientGameTest {
 			// The default drops to 30 fps after a minute without input.
 			minecraft.options.inactivityFpsLimit().set(InactivityFpsLimit.MINIMIZED);
 		});
+		if ("guest".equals(System.getenv("SPEEDGEN_SCENES"))) {
+			this.guest(context);
+			return;
+		}
+		if ("server".equals(System.getenv("SPEEDGEN_SCENES"))) {
+			this.server(context);
+			return;
+		}
 		try (TestSingleplayerContext world = context.worldBuilder().setUseConsistentSettings(false).adjustSettings(settings -> {
 			settings.setSeed("12345");
 			settings.setGameMode(WorldCreationUiState.SelectedGameMode.CREATIVE);
@@ -36,6 +64,37 @@ public final class LodGameTest implements FabricClientGameTest {
 			world.getServer().runCommand("gamerule send_command_feedback false");
 			world.getServer().runCommand("time set noon");
 			world.getServer().runCommand("gamemode spectator @a");
+			if ("host".equals(System.getenv("SPEEDGEN_SCENES"))) {
+				// A world opened to others, as Essential and "Open to LAN" do; "guest" joins from a second game.
+				world.getServer().runOnServer(server -> {
+					server.setUsesAuthentication(false);
+					((IntegratedServer)server).publishServer(MinecraftServer.MultiplayerScope.LAN, true, 25591);
+				});
+				context.runOnClient(minecraft -> minecraft.options.renderDistance().set(4));
+				this.shoot(context, world, "host", 700, 150, 500, 160, 10);
+				System.out.println("[speedgen] world is open");
+				world.getServer().waitFor(server -> server.getPlayerCount() == 2, 2400);
+				world.getServer().runCommand("gamemode spectator Guest");
+				world.getServer().runCommand("tp Guest 700 150 500 160 10");
+				world.getServer().waitFor(server -> server.getPlayerCount() == 1, 2400);
+				System.out.println("[speedgen] guest came and left");
+				return;
+			}
+			if ("overhang".equals(System.getenv("SPEEDGEN_SCENES"))) {
+				List<int[]> cliffs = world.getServer().computeOnServer(server -> TreeCheck.findOverhangs(server.overworld()));
+				for (boolean real : new boolean[]{false, true}) {
+					context.runOnClient(minecraft -> minecraft.options.renderDistance().set(real ? 12 : 2));
+					for (int i = 0; i < cliffs.size(); i++) {
+						int[] cliff = cliffs.get(i);
+						this.shoot(context, world, "overhang" + i + (real ? "_real" : ""), cliff[0], cliff[1], cliff[2], cliff[3], 8);
+					}
+				}
+				return;
+			}
+			if ("memory".equals(System.getenv("SPEEDGEN_SCENES"))) {
+				this.memory(context, world);
+				return;
+			}
 			if ("wide".equals(System.getenv("SPEEDGEN_SCENES"))) {
 				this.wide(context, world);
 				return;
@@ -293,6 +352,113 @@ public final class LodGameTest implements FabricClientGameTest {
 		context.waitTicks(10);
 		context.takeScreenshot(TestScreenshotOptions.of("options").withSize(854, 480));
 		context.setScreen(() -> null);
+	}
+
+	/** What LODs keep in memory: a world full of them against the same world after they are switched off, which frees everything. */
+	private void memory(final ClientGameTestContext context, final TestSingleplayerContext world) {
+		OperatingSystemMXBean system = (OperatingSystemMXBean)ManagementFactory.getOperatingSystemMXBean();
+		LongAccumulator direct = new LongAccumulator(Math::max, 0L);
+		LongAccumulator process = new LongAccumulator(Math::max, 0L);
+		Thread watcher = Thread.startVirtualThread(() -> {
+			while (!Thread.currentThread().isInterrupted()) {
+				direct.accumulate(direct());
+				process.accumulate(system.getCommittedVirtualMemorySize());
+				LockSupport.parkNanos(50_000_000L);
+			}
+		});
+		for (int[] place : new int[][]{{700, 500}, {-3000, 2000}, {4000, -5000}}) {
+			this.shoot(context, world, "memory" + place[0], place[0], 160, place[1], 150, 10);
+			int frames = 0;
+			for (int second = 0; second < 4; second++) {
+				context.waitTicks(20);
+				frames += context.computeOnClient(minecraft -> minecraft.getFps());
+			}
+			System.out.printf("[speedgen] %.1f fps over four seconds, %s%n", frames / 4.0, context.computeOnClient(minecraft -> LodRenderer.INSTANCE.stats()));
+		}
+		ThreadMXBean threads = (ThreadMXBean)ManagementFactory.getThreadMXBean();
+		// Workers end after five idle seconds, so ask before that.
+		long made = Arrays.stream(threads.getThreadInfo(threads.getAllThreadIds())).filter(thread -> thread != null && thread.getThreadName().equals("SpeedGen LOD"))
+			.mapToLong(thread -> threads.getThreadAllocatedBytes(thread.getThreadId())).sum();
+		watcher.interrupt();
+		System.out.printf("[speedgen] workers made %d MB of temporary data; at most %d MB direct, %d MB for the whole game%n", made >> 20, direct.get() >> 20, process.get() >> 20);
+		String loaded = context.computeOnClient(minecraft -> LodRenderer.INSTANCE.stats());
+		// Until workers have ended and Minecraft has unloaded the chunks of the places before.
+		context.waitTicks(400);
+		long[] with = used(context);
+		String classes = histogram();
+		context.runOnClient(minecraft -> LodOption.ENABLED.set(0));
+		context.waitTicks(20);
+		long[] without = used(context);
+		String fewer = histogram();
+		System.out.printf("[speedgen] memory with LODs: %d MB heap, %d MB direct; without: %d MB, %d MB; %s%n", with[0] >> 20, with[1] >> 20, without[0] >> 20, without[1] >> 20, loaded);
+		System.out.println("HISTOGRAM WITH\n" + classes + "HISTOGRAM WITHOUT\n" + fewer + "HISTOGRAM END");
+		context.runOnClient(minecraft -> LodOption.ENABLED.set(1));
+	}
+
+	private static long[] used(final ClientGameTestContext context) {
+		for (int i = 0; i < 3; i++) {
+			System.gc();
+			context.waitTicks(10);
+		}
+		return new long[]{ManagementFactory.getMemoryMXBean().getHeapMemoryUsage().getUsed(), direct()};
+	}
+
+	private static long direct() {
+		return ManagementFactory.getPlatformMXBeans(BufferPoolMXBean.class).stream().filter(pool -> pool.getName().equals("direct")).mapToLong(BufferPoolMXBean::getMemoryUsed).sum();
+	}
+
+	private static String histogram() {
+		try {
+			return ((String)ManagementFactory.getPlatformMBeanServer().invoke(
+				new ObjectName("com.sun.management:type=DiagnosticCommand"), "gcClassHistogram", new Object[]{new String[0]}, new String[]{String[].class.getName()}
+			)).lines().limit(400).reduce("", (all, line) -> all + line + "\n");
+		} catch (JMException e) {
+			throw new IllegalStateException(e);
+		}
+	}
+
+	private void guest(final ClientGameTestContext context) {
+		context.runOnClient(minecraft -> ConnectScreen.startConnecting(
+			minecraft.gui.screen(), minecraft, ServerAddress.parseString("localhost:25591"), new ServerData("host", "localhost:25591", ServerData.Type.OTHER), false, null
+		));
+		System.out.printf("[speedgen] LODs from another player's world after %d ticks%n", context.waitFor(minecraft -> LodRenderer.INSTANCE.complete(), 2000));
+		for (int i = 0; i < 3; i++) {
+			context.waitTicks(80);
+			context.takeScreenshot("guest" + i);
+		}
+		System.out.println("[speedgen] guest sees " + context.computeOnClient(minecraft -> minecraft.options.getEffectiveRenderDistance()) + " chunks, wants " + context.computeOnClient(minecraft -> minecraft.options.renderDistance().get()));
+		context.runOnClient(minecraft -> minecraft.disconnectFromWorld(Component.literal("done")));
+		context.setScreen(TitleScreen::new);
+	}
+
+	/** A dedicated server, whose land the player has to work out from its answer alone. */
+	private void server(final ClientGameTestContext context) {
+		Properties properties = new Properties();
+		properties.setProperty("server-port", "25590");
+		properties.setProperty("online-mode", "false");
+		properties.setProperty("view-distance", "4");
+		try (TestDedicatedServerContext server = context.worldBuilder().setUseConsistentSettings(false).adjustSettings(settings -> settings.setSeed("12345")).createServer(properties)) {
+			try (TestDedicatedServerConnection connection = server.connect()) {
+				server.runCommand("time set noon");
+				server.runCommand("gamemode spectator @a");
+				server.runCommand("tp @a 700 150 500 160 10");
+				System.out.printf("[speedgen] LODs from a server after %d ticks%n", context.waitFor(minecraft -> LodRenderer.INSTANCE.complete(), 2400));
+				context.waitTicks(40);
+				context.takeScreenshot("server");
+				ServerLevel overworld = server.computeOnServer(MinecraftServer::overworld);
+				context.runOnClient(minecraft -> TreeCheck.compareRemote(overworld, minecraft));
+				server.runCommand("execute in minecraft:the_end run tp @a 1200 140 0 0 10");
+				context.waitTicks(20);
+				System.out.printf("[speedgen] LODs of the End after %d ticks%n", context.waitFor(minecraft -> LodRenderer.INSTANCE.complete(), 2400));
+				ServerLevel end = server.computeOnServer(found -> found.getLevel(Level.END));
+				context.runOnClient(minecraft -> TreeCheck.compareRemote(end, minecraft));
+				context.takeScreenshot("server_end");
+			}
+			context.waitTicks(5);
+			if (context.computeOnClient(minecraft -> LodRenderer.INSTANCE.active())) {
+				throw new AssertionError("LODs stay in memory after leaving");
+			}
+		}
 	}
 
 	private void wide(final ClientGameTestContext context, final TestSingleplayerContext world) {

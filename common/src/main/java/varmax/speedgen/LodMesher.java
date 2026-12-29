@@ -2,7 +2,6 @@ package varmax.speedgen;
 
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -25,6 +24,7 @@ import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.level.lighting.LevelLightEngine;
 import net.minecraft.world.level.material.FluidState;
 import org.jspecify.annotations.Nullable;
+import org.lwjgl.system.MemoryUtil;
 
 /** Turns sampled columns into packed quads: 16 bytes each, unpacked by lod.vsh. */
 final class LodMesher {
@@ -92,13 +92,26 @@ final class LodMesher {
 	private final Map<Strip, int[]> rows = new HashMap<>();
 	private final Map<Strip, int[]> bands = new HashMap<>();
 	private @Nullable LodLight light;
-	/** Trees by column, or null if there are none. */
+	/** Trees and overhanging rock by column, or null if there are none. */
 	private final LodTrees.Run[] @Nullable [] runs;
-	private final @Nullable ByteBuffer[] quads = new ByteBuffer[SLOTS];
+	private final Scratch scratch = SCRATCH.get();
 	private final int[] low = new int[PARTS * PARTS];
 	private final int[] high = new int[PARTS * PARTS];
 
-	/** Slot s is the quads from {@code starts[s]} to {@code starts[s + 1]}, see {@link #slot}. Parts reach from {@code low} to {@code high}, and squares are solid up to {@code solid}. */
+	private static final int DARK = 0x01010101 * Math.round(LodLight.brightness(0.0F) * 255.0F / 15.0F) * 15;
+	/** Tiles of different detail find the same caves, but up to this many blocks apart sideways and down. */
+	private static final int CAVE_NEAR = 8;
+	private static final int CAVE_DEPTH = 8;
+	private static final ThreadLocal<Scratch> SCRATCH = ThreadLocal.withInitial(Scratch::new);
+
+	/** Quads in the order they come, four ints each, and the slot each belongs to. Workers keep theirs from tile to tile. */
+	private static final class Scratch {
+		private int[] quads = new int[4 << 14];
+		private short[] slots = new short[1 << 14];
+		private int count;
+	}
+
+	/** {@code quads} is native memory that whoever takes the mesh has to free. Slot s is the quads from {@code starts[s]} to {@code starts[s + 1]}, see {@link #slot}. Parts reach from {@code low} to {@code high}, and squares are solid up to {@code solid}. */
 	record Mesh(@Nullable ByteBuffer quads, int[] starts, int[] low, int[] high, int[] solid) {
 		int minY() {
 			return Arrays.stream(this.low).min().getAsInt();
@@ -129,7 +142,8 @@ final class LodMesher {
 		this.originZ = originZ;
 		this.step = step;
 		this.near = step <= NEAR_STEP;
-		this.runs = step == LodTrees.CROWN_STEP ? new LodTrees.Run[SIZE * SIZE][] : tile.growth().runs();
+		this.scratch.count = 0;
+		this.runs = step == LodTrees.CROWN_STEP || tile.growth().runs() == null && !tile.overhangs().isEmpty() ? new LodTrees.Run[SIZE * SIZE][] : tile.growth().runs();
 	}
 
 	static Mesh build(final LodSampler.Tile tile, final LodSampler sampler, final LodMaterials materials, final int originX, final int originZ, final int step) {
@@ -163,14 +177,12 @@ final class LodMesher {
 		}
 		mesher.bands.forEach(mesher::quad);
 		int[] starts = new int[SLOTS + 1];
-		for (int slot = 0; slot < SLOTS; slot++) {
-			starts[slot + 1] = starts[slot] + (mesher.quads[slot] == null ? 0 : mesher.quads[slot].position() / QUAD_BYTES);
+		Scratch scratch = mesher.scratch;
+		for (int i = 0; i < scratch.count; i++) {
+			starts[scratch.slots[i] + 1]++;
 		}
-		ByteBuffer all = allocate(starts[SLOTS] * QUAD_BYTES);
-		for (ByteBuffer slot : mesher.quads) {
-			if (slot != null) {
-				all.put(slot.flip());
-			}
+		for (int slot = 0; slot < SLOTS; slot++) {
+			starts[slot + 1] += starts[slot];
 		}
 		int[] solid = new int[SQUARES * SQUARES];
 		Arrays.fill(solid, Integer.MAX_VALUE);
@@ -180,15 +192,20 @@ final class LodMesher {
 				solid[square] = Math.min(solid[square], mesher.top[index(x, z)]);
 			}
 		}
-		return new Mesh(all.flip(), starts, mesher.low, mesher.high, solid);
+		// Last, so that nothing can fail and leave it behind.
+		ByteBuffer all = scratch.count == 0 ? null : MemoryUtil.memAlloc(scratch.count * QUAD_BYTES);
+		int[] next = starts.clone();
+		for (int i = 0; i < scratch.count; i++) {
+			int at = next[scratch.slots[i]]++ * QUAD_BYTES;
+			for (int j = 0; j < 4; j++) {
+				all.putInt(at + j * Integer.BYTES, scratch.quads[i * 4 + j]);
+			}
+		}
+		return new Mesh(all, starts, mesher.low, mesher.high, solid);
 	}
 
 	private static int index(final int x, final int z) {
 		return (x + 1) * SIZE + z + 1;
-	}
-
-	private static ByteBuffer allocate(final int bytes) {
-		return ByteBuffer.allocateDirect(bytes).order(ByteOrder.nativeOrder());
 	}
 
 	private static long pack(final int tint, final int material) {
@@ -224,6 +241,12 @@ final class LodMesher {
 			this.top[index] = LodSampler.NO_GROUND;
 			return;
 		}
+		LodSampler.Overhang overhang = this.tile.overhangs().get(column);
+		if (overhang != null) {
+			ground = overhang.floor();
+			water = this.water[index] = overhang.water();
+			this.runs[index] = stack(overhang.rock(), this.runs[index]);
+		}
 		Holder<Biome> biomeHolder = this.tile.biomes()[column];
 		Biome biome = biomeHolder.value();
 		this.tints.move(x, z);
@@ -231,7 +254,7 @@ final class LodMesher {
 		int seaLevel = this.sampler.seaLevel();
 		BlockState fluid = this.sampler.fluid();
 		boolean submerged = water != LodSampler.NO_GROUND;
-		BlockState surface = this.tile.surface()[column] == null ? STONE : this.tile.surface()[column];
+		BlockState surface = overhang != null ? overhang.surface() : this.tile.surface()[column] == null ? STONE : this.tile.surface()[column];
 		float light = submerged ? LodLight.brightness(15 - (water - 1 - ground)) : 1.0F;
 		if (this.step == LodTrees.CROWN_STEP && !submerged) {
 			LodTrees.Run crown = this.sampler.trees().canopy(biomeHolder, surface).crown(this.hash(x, z));
@@ -261,6 +284,27 @@ final class LodMesher {
 			this.top[index] = seaLevel - Math.floorDiv(seaLevel - this.top[index], unit) * unit;
 			this.coverWithTrees(index, x, z, biomeHolder, surface);
 		}
+	}
+
+	/** Trees go on top of the rock they grow on. */
+	private static LodTrees.Run[] stack(final LodTrees.Run[] rock, final LodTrees.Run @Nullable [] trees) {
+		if (trees == null) {
+			return rock;
+		}
+		List<LodTrees.Run> result = new ArrayList<>(List.of(rock));
+		int top = rock[rock.length - 1].top();
+		for (LodTrees.Run run : trees) {
+			if (run.top() > top) {
+				result.add(new LodTrees.Run(Math.max(run.bottom(), top), run.top(), run.state()));
+			}
+		}
+		return result.toArray(LodTrees.Run[]::new);
+	}
+
+	/** How many of a column's runs are rock. */
+	private int rocks(final int index) {
+		LodSampler.Overhang overhang = this.tile.overhangs().get(this.tile.index(index / SIZE - 1, index % SIZE - 1));
+		return overhang == null ? 0 : overhang.rock().length;
 	}
 
 	private long waterLook(final BlockState fluid, final Biome biome, final int floor, final int water) {
@@ -318,13 +362,23 @@ final class LodMesher {
 		}
 		this.top(UP, x, z, top, this.topLook[index], !this.near && this.waterLook[index] != 0L ? this.even(FULL_BRIGHT) : this.shades(UP, x, top - 1, z));
 		if (this.near && this.waterLook[index] != 0L) {
-			int water = this.tile.water()[this.tile.index(x, z)];
+			LodSampler.Overhang overhang = this.tile.overhangs().get(this.tile.index(x, z));
+			int water = overhang == null ? this.tile.water()[this.tile.index(x, z)] : overhang.water();
 			// Fluids are lit flat, by the brighter of their own space and the one above.
 			this.top(UP, x, z, water, this.waterLook[index], this.even(this.light.flat(x, water, z)));
 		}
 		for (int direction = NORTH; direction <= EAST; direction++) {
 			boolean tileEdge = direction == NORTH ? z == 0 : direction == SOUTH ? z == CELLS - 1 : direction == WEST ? x == 0 : x == CELLS - 1;
 			int bottom = this.wallBottom(index, index + NEIGHBOR[direction], tileEdge);
+			if (!this.tile.overhangs().isEmpty() && (this.near || this.waterLook[index] == 0L) && atEdge(direction, x, z)) {
+				// The land next door may be hollow in other places than this tile thinks, and sky would show through it. Caves are dark, but not where heights just differ a little.
+				int lowest = this.lowest(x, z);
+				int skirt = Math.min(bottom, top) - Math.max(4, this.step * 2);
+				if (lowest < skirt) {
+					bottom = skirt;
+					this.extend(new Strip(direction, direction <= SOUTH ? z : x, lowest, skirt, this.look(STONE, Direction.NORTH, 1.0F), DARK), direction <= SOUTH ? x : z);
+				}
+			}
 			int along = direction <= SOUTH ? z : x;
 			boolean quarterEdge = along == (direction == NORTH || direction == WEST ? CELLS / 2 : CELLS / 2 - 1);
 			if (!this.near && this.waterLook[index] != 0L && this.step <= MAX_SEA_WALL_STEP && (tileEdge || quarterEdge)) {
@@ -360,14 +414,27 @@ final class LodMesher {
 		return tileEdge && !flat ? Math.min(bottom, this.top[index]) - Math.min(this.step * 2, 64) : bottom;
 	}
 
+	/** How deep caves next to a cell could be, or the highest number if there are none nearby. */
+	private int lowest(final int x, final int z) {
+		int reach = Math.min(this.tile.border(), CAVE_NEAR / this.step);
+		int low = Integer.MAX_VALUE;
+		for (int nextX = x - reach; nextX <= x + reach; nextX++) {
+			for (int nextZ = z - reach; nextZ <= z + reach; nextZ++) {
+				LodSampler.Overhang overhang = this.tile.overhangs().get(this.tile.index(nextX, nextZ));
+				low = overhang == null ? low : Math.min(low, overhang.floor() - CAVE_DEPTH);
+			}
+		}
+		return low;
+	}
+
 	/** The surface block's own side first, then whatever the surface rules put below it. */
 	private void emitWall(final int direction, final int x, final int z, final int index, final int bottom, final int top) {
 		int upper = this.near ? Math.max(bottom, top - this.step) : bottom;
-		this.side(direction, x, z, upper, top, this.sideLook[index]);
+		this.openSide(direction, x, z, upper, top, this.sideLook[index]);
 		if (upper == bottom) {
 			return;
 		}
-		BlockState[] below = this.tile.walls()[this.tile.index(x, z)];
+		BlockState[] below = this.rocks(index) > 0 ? null : this.tile.walls()[this.tile.index(x, z)];
 		this.tints.move(x, z);
 		int from = upper;
 		while (from > bottom) {
@@ -376,9 +443,33 @@ final class LodMesher {
 			while (to > bottom && wallBlock(below, top - 1 - to) == state) {
 				to--;
 			}
-			this.side(direction, x, z, to, from, this.look(state, Direction.NORTH, 1.0F));
+			this.openSide(direction, x, z, to, from, this.look(state, Direction.NORTH, 1.0F));
 			from = to;
 		}
+	}
+
+	/** Leaves out what rock hanging next door covers. */
+	private void openSide(final int direction, final int x, final int z, final int bottom, final int top, final long look) {
+		int neighbor = index(x, z) + NEIGHBOR[direction];
+		int rocks = this.rocks(neighbor);
+		int from = bottom;
+		for (int i = 0; i < rocks && !atEdge(direction, x, z); i++) {
+			LodTrees.Run rock = this.runs[neighbor][i];
+			if (rock.top() > from && rock.bottom() < top) {
+				if (rock.bottom() > from) {
+					this.side(direction, x, z, from, rock.bottom(), look);
+				}
+				from = rock.top();
+			}
+		}
+		if (from < top) {
+			this.side(direction, x, z, from, top, look);
+		}
+	}
+
+	/** Whether a tile of another detail may be next door: at the rim, and in the middle, as each quarter can be replaced alone. */
+	private static boolean atEdge(final int direction, final int x, final int z) {
+		return (direction <= SOUTH ? z : x) % (CELLS / 2) == (direction == NORTH || direction == WEST ? 0 : CELLS / 2 - 1);
 	}
 
 	private static BlockState wallBlock(final BlockState @Nullable [] below, final int depth) {
@@ -391,36 +482,43 @@ final class LodMesher {
 			return;
 		}
 		LodTrees.Run[] runs = this.runs[index];
+		int rocks = this.rocks(index);
 		this.tints.move(x, z);
 		for (int i = 0; i < runs.length; i++) {
 			LodTrees.Run run = runs[i];
 			this.pos.set(this.originX + x * this.step, run.bottom(), this.originZ + z * this.step);
-			if (i + 1 == runs.length || runs[i + 1].bottom() > run.top()) {
-				boolean snowy = i + 1 == runs.length && run.state().getBlock() instanceof LeavesBlock && this.top[index] != LodSampler.NO_GROUND
+			// Leaves on rock are see-through.
+			if (i < rocks || i + 1 == runs.length || runs[i + 1].bottom() > run.top()) {
+				boolean snowy = i + 1 == runs.length && (i < rocks || run.state().getBlock() instanceof LeavesBlock) && this.top[index] != LodSampler.NO_GROUND
 					&& this.freezes(this.tile.biomes()[this.tile.index(x, z)].value(), run.top());
 				this.top(UP, x, z, run.top(), this.look(snowy ? SNOW : run.state(), Direction.UP, 1.0F), this.shades(UP, x, run.top() - 1, z));
 			}
 			if ((i == 0 || runs[i - 1].top() < run.bottom()) && run.bottom() > this.top[index]) {
 				this.top(DOWN, x, z, run.bottom(), this.look(run.state(), Direction.DOWN, 1.0F), this.shades(DOWN, x, run.bottom(), z));
 			}
-			long look = this.look(run.state(), Direction.NORTH, 1.0F);
+			long look = this.look(run.state(), i < rocks && !this.near ? Direction.UP : Direction.NORTH, 1.0F);
 			for (int direction = NORTH; direction <= EAST; direction++) {
-				this.emitTreeSide(direction, x, z, index + NEIGHBOR[direction], run, look);
+				if (i < rocks && atEdge(direction, x, z)) {
+					// Next door the gap may be elsewhere, so close the rock here.
+					this.side(direction, x, z, run.bottom(), run.top(), look);
+					continue;
+				}
+				int neighbor = index + NEIGHBOR[direction];
+				this.emitTreeSide(direction, x, z, neighbor, run, look, i < rocks ? this.rocks(neighbor) : this.hasTrees(neighbor) ? this.runs[neighbor].length : 0);
 			}
 		}
 	}
 
-	/** Only the parts of a run that the neighbouring column leaves open. */
-	private void emitTreeSide(final int direction, final int x, final int z, final int neighbor, final LodTrees.Run run, final long look) {
+	/** Only the parts of a run that the neighbouring column and the first few of its runs leave open. */
+	private void emitTreeSide(final int direction, final int x, final int z, final int neighbor, final LodTrees.Run run, final long look, final int covering) {
 		int from = Math.max(run.bottom(), this.top[neighbor]);
-		if (this.hasTrees(neighbor)) {
-			for (LodTrees.Run other : this.runs[neighbor]) {
-				if (other.top() > from && other.bottom() < run.top()) {
-					if (other.bottom() > from) {
-						this.side(direction, x, z, from, other.bottom(), look);
-					}
-					from = other.top();
+		for (int i = 0; i < covering; i++) {
+			LodTrees.Run other = this.runs[neighbor][i];
+			if (other.top() > from && other.bottom() < run.top()) {
+				if (other.bottom() > from) {
+					this.side(direction, x, z, from, other.bottom(), look);
 				}
+				from = other.top();
 			}
 		}
 		if (from < run.top()) {
@@ -555,7 +653,12 @@ final class LodMesher {
 		int open = this.top[index + NEIGHBOR[direction]];
 		if (this.step > 1) {
 			// From this far a face can do with the light at its middle.
-			int light = this.light == null ? FULL_BRIGHT : this.light.front(direction, x, Math.max((bottom + top) / 2, Math.min(open, top - 1)), z);
+			int middle = Math.max((bottom + top) / 2, open);
+			int light = this.light == null ? FULL_BRIGHT : this.light.front(direction, x, middle, z);
+			if (this.light != null && this.light.opaque(x + (direction == WEST ? -1 : direction == EAST ? 1 : 0), middle, z + (direction == NORTH ? -1 : direction == SOUTH ? 1 : 0))) {
+				// The middle lies inside a trunk or rock next door, where it is always dark.
+				light = Math.max(light & 0xFF, Math.max(this.light.front(direction, x, bottom, z) & 0xFF, this.light.front(direction, x, top - 1, z) & 0xFF)) * 0x01010101;
+			}
 			this.extend(new Strip(direction, plane, bottom, top, look, this.wallShades(light, index, index + NEIGHBOR[direction], bottom, top)), position);
 			return;
 		}
@@ -607,18 +710,20 @@ final class LodMesher {
 			? (shape & 0xFF) / (PART * this.step) + (shape >> 8 & 0xFF) / (PART * this.step) * PARTS
 			: (shape & 0x7F) / PART + (shape >> 7 & 0x7F) / PART * PARTS;
 		int slot = slot(part, group);
-		if (this.quads[slot] == null) {
-			this.quads[slot] = allocate(256 * QUAD_BYTES);
-		} else if (!this.quads[slot].hasRemaining()) {
-			this.quads[slot] = allocate(this.quads[slot].capacity() * 2).put(this.quads[slot].flip());
+		Scratch scratch = this.scratch;
+		if (scratch.count == scratch.slots.length) {
+			scratch.slots = Arrays.copyOf(scratch.slots, scratch.count * 2);
+			scratch.quads = Arrays.copyOf(scratch.quads, scratch.count * 8);
 		}
-		ByteBuffer target = this.quads[slot];
+		int[] target = scratch.quads;
+		int at = scratch.count * 4;
+		scratch.slots[scratch.count++] = (short)slot;
 		// Like Sodium, split the quad along its brighter diagonal.
 		boolean flip = (shades & 0xFF) + (shades >> 16 & 0xFF) < (shades >> 8 & 0xFF) + (shades >>> 24);
-		target.putInt(shape | (flip ? 1 << 31 : 0));
-		target.putInt(Math.max(bottom, -2048) & 0xFFF | (top & 0xFFF) << 12 | shades << 24);
-		target.putInt((int)look & 0xFFFFFF | (shades >> 8 & 0xFF) << 24);
-		target.putInt((int)(look >>> 32) & 0xFFFF | shades >>> 16 << 16);
+		target[at] = shape | (flip ? 1 << 31 : 0);
+		target[at + 1] = Math.max(bottom, -2048) & 0xFFF | (top & 0xFFF) << 12 | shades << 24;
+		target[at + 2] = (int)look & 0xFFFFFF | (shades >> 8 & 0xFF) << 24;
+		target[at + 3] = (int)(look >>> 32) & 0xFFFF | shades >>> 16 << 16;
 		this.low[part] = Math.min(this.low[part], bottom);
 		this.high[part] = Math.max(this.high[part], top);
 	}

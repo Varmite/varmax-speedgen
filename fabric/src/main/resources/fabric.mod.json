@@ -5,15 +5,18 @@
 	"name": "Varmax SpeedGen",
 	"description": "Draws distant terrain straight from the world seed's noise, without generating chunks.",
 	"icon": "assets/varmax_speedgen/icon.png",
-	"environment": "client",
+	"environment": "*",
 	"entrypoints": {
+		"preLaunch": ["varmax.speedgen.fabric.SodiumCheck"],
 		"sodium:config_api_user": ["varmax.speedgen.fabric.SodiumOptions"]
 	},
 	"mixins": ["varmax_speedgen.mixins.json"],
 	"depends": {
 		"fabricloader": ">=${loader_version}",
 		"minecraft": "~${minecraft_version}",
-		"java": ">=25",
-		"sodium": ">=${sodium_version}"
+		"java": ">=25"
+	},
+	"breaks": {
+		"sodium": "<${sodium_version}"
 	}
 }

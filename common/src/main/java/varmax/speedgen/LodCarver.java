@@ -1,8 +1,6 @@
 package varmax.speedgen;
 
-import java.util.Collections;
-import java.util.LinkedHashMap;
-import java.util.Map;
+import it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap;
 import java.util.Optional;
 import java.util.function.LongFunction;
 import net.minecraft.core.Holder;
@@ -28,8 +26,8 @@ final class LodCarver {
 	private final NoiseBasedChunkGenerator generator;
 	private final RandomState randomState;
 	private final NoiseBiomeResolver biomes;
-	private final Map<Long, Optional<CarvingMask>> masks = cache(1024);
-	private final Map<Long, Holder<Biome>> starts = cache(16_384);
+	private final Cache<Optional<CarvingMask>> masks = new Cache<>(1024);
+	private final Cache<Holder<Biome>> starts = new Cache<>(16_384);
 
 	LodCarver(final NoiseBasedChunkGenerator generator, final RandomState randomState) {
 		this.generator = generator;
@@ -37,28 +35,49 @@ final class LodCarver {
 		this.biomes = generator.getBiomeSource().createResolver(randomState.createClimateSampler(SamplerContext.EMPTY_UNCACHED));
 	}
 
-	private static <T> Map<Long, T> cache(final int size) {
-		return Collections.synchronizedMap(new LinkedHashMap<>(16, 0.75F, true) {
-			@Override
-			protected boolean removeEldestEntry(final Map.Entry<Long, T> eldest) {
-				return this.size() > size;
+	/** The last chunks asked for. */
+	private static final class Cache<T> {
+		private final Long2ObjectLinkedOpenHashMap<T> values = new Long2ObjectLinkedOpenHashMap<>();
+		private final int size;
+
+		Cache(final int size) {
+			this.size = size;
+		}
+
+		/** Computes outside the lock: two workers doing the same chunk is cheaper than all of them waiting. */
+		T get(final long key, final LongFunction<T> compute) {
+			T value;
+			synchronized (this) {
+				value = this.values.getAndMoveToLast(key);
 			}
-		});
+			if (value == null) {
+				value = compute.apply(key);
+				synchronized (this) {
+					this.values.putAndMoveToLast(key, value);
+					if (this.values.size() > this.size) {
+						this.values.removeFirst();
+					}
+				}
+			}
+			return value;
+		}
+
+		synchronized void clear() {
+			if (!this.values.isEmpty()) {
+				this.values.clear();
+				this.values.trim();
+			}
+		}
 	}
 
-	/** Computes outside the lock: two workers doing the same chunk is cheaper than all of them waiting. */
-	private static <T> T get(final Map<Long, T> cache, final long key, final LongFunction<T> compute) {
-		T value = cache.get(key);
-		if (value == null) {
-			value = compute.apply(key);
-			cache.put(key, value);
-		}
-		return value;
+	void clear() {
+		this.masks.clear();
+		this.starts.clear();
 	}
 
 	/** Everything that may be dug out of a chunk, or null for nothing. */
 	CarvingMask holes(final int chunkX, final int chunkZ) {
-		return get(this.masks, ChunkPos.pack(chunkX, chunkZ), key -> Optional.ofNullable(this.carve(new ChunkPos(chunkX, chunkZ)))).orElse(null);
+		return this.masks.get(ChunkPos.pack(chunkX, chunkZ), key -> Optional.ofNullable(this.carve(new ChunkPos(chunkX, chunkZ)))).orElse(null);
 	}
 
 	private CarvingMask carve(final ChunkPos chunk) {
@@ -68,7 +87,7 @@ final class LodCarver {
 		for (int x = chunk.x() - REACH; x <= chunk.x() + REACH; x++) {
 			for (int z = chunk.z() - REACH; z <= chunk.z() + REACH; z++) {
 				ChunkPos source = new ChunkPos(x, z);
-				Holder<Biome> biome = get(this.starts, source.pack(), key -> this.biomes.getNoiseBiome(QuartPos.fromBlock(source.getMinBlockX()), 0, QuartPos.fromBlock(source.getMinBlockZ())));
+				Holder<Biome> biome = this.starts.get(source.pack(), key -> this.biomes.getNoiseBiome(QuartPos.fromBlock(source.getMinBlockX()), 0, QuartPos.fromBlock(source.getMinBlockZ())));
 				int index = 0;
 				for (Holder<WorldCarver> carver : this.generator.getBiomeGenerationSettings(biome).getCarvers()) {
 					random.setLargeFeatureSeed(this.randomState.seed() + index++, x, z);

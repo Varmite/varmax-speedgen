@@ -15,11 +15,11 @@ import java.util.concurrent.ConcurrentHashMap;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderSet;
-import net.minecraft.server.level.ServerLevel;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.level.EmptyBlockGetter;
+import net.minecraft.world.level.WorldGenLevel;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.BiomeResolver;
 import net.minecraft.world.level.biome.FeatureSorter;
@@ -31,6 +31,7 @@ import net.minecraft.world.level.block.LeavesBlock;
 import net.minecraft.world.level.block.LiquidBlock;
 import net.minecraft.world.level.block.RenderShape;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.ChunkGenerator;
 import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.level.levelgen.GenerationStep;
 import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
@@ -68,7 +69,7 @@ public final class LodTrees {
 
 	private final NoiseBasedChunkGenerator generator;
 	private final long seed;
-	private final @Nullable ServerLevel level;
+	private final @Nullable LodSource source;
 	private final DimensionType dimension;
 	private final Contents contents;
 	private final @Nullable LodStructures structures;
@@ -111,14 +112,14 @@ public final class LodTrees {
 	}
 
 	LodTrees(
-		final NoiseBasedChunkGenerator generator, final long seed, final DimensionType dimension, final @Nullable ServerLevel level,
+		final NoiseBasedChunkGenerator generator, final long seed, final DimensionType dimension, final @Nullable LodSource source,
 		final Contents contents, final LodSampler sampler
 	) {
 		this.contents = contents;
-		this.structures = contents.structures && level != null ? new LodStructures(level, sampler) : null;
+		this.structures = contents.structures && source != null ? new LodStructures(source, dimension, sampler) : null;
 		this.generator = generator;
 		this.seed = seed;
-		this.level = level;
+		this.source = source;
 		this.dimension = dimension;
 		// Same call as ChunkGenerator.featuresPerStep, because a feature's position in this list is part of its seed.
 		List<FeatureSorter.StepFeatureData> steps = FeatureSorter.buildFeaturesPerStep(
@@ -169,6 +170,10 @@ public final class LodTrees {
 		return level instanceof TreeLevel;
 	}
 
+	public static ChunkGenerator generatorOf(final WorldGenLevel level) {
+		return ((TreeLevel)level).generator();
+	}
+
 	public static boolean isBuildingStructures() {
 		return LodStructures.BUILDING.get();
 	}
@@ -193,6 +198,12 @@ public final class LodTrees {
 
 	/** Runs per cell, bottom to top, indexed like {@link LodMesher}'s columns, and blocks that are not cubes by position. */
 	record Growth(Run[] @Nullable [] runs, Long2ObjectMap<BlockState> models) {
+	}
+
+	void rest() {
+		if (this.structures != null) {
+			this.structures.rest();
+		}
 	}
 
 	/** The structures on and around a tile. */
@@ -483,6 +494,6 @@ public final class LodTrees {
 		final int[] ground, final int[] water, final BlockState[] surface, final int size, final int minX, final int minZ, final int step, final int seaLevel, final BlockState fluid,
 		final BiomeResolver biomes
 	) {
-		return new TreeLevel(ground, water, surface, size, minX, minZ, step, seaLevel, fluid, biomes, this.seed, this.level, this.dimension);
+		return new TreeLevel(ground, water, surface, size, minX, minZ, step, seaLevel, fluid, biomes, this.seed, this.source, this.dimension);
 	}
 }

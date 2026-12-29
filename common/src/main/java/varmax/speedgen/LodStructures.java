@@ -11,12 +11,13 @@ import java.util.concurrent.ConcurrentHashMap;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.registries.Registries;
-import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.LevelHeightAccessor;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.ChunkGenerator;
 import net.minecraft.world.level.chunk.ChunkGeneratorStructureState;
+import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.level.levelgen.Beardifier;
 import net.minecraft.world.level.levelgen.GenerationStep;
 import net.minecraft.world.level.levelgen.WorldgenRandom;
@@ -44,16 +45,19 @@ final class LodStructures {
 	private static final int REACH = 8;
 	/** How far structures bend the land around them, as in Beardifier. */
 	private static final int BEARD_RADIUS = 12;
+	private static final int MAX_IDLE_STARTS = 4096;
 	private static final Logger LOGGER = LogUtils.getLogger();
 
-	private final ServerLevel level;
+	private final LodSource source;
+	private final LevelHeightAccessor heights;
+	private final DimensionType dimension;
 	private final ChunkGenerator generator;
 	private final LodSampler sampler;
 	private final ChunkGeneratorStructureState state;
 	private final List<StructureSet> sets;
 	/** Position among the structures of the same decoration step, which is part of the seed. */
 	private final Map<Structure, Integer> indices = new HashMap<>();
-	/** shortcut: never emptied while a world is open, upgrade if exploring for hours uses too much memory. */
+	/** Laying out a village again takes a while, so only emptied when it gets large. */
 	private final Map<Place, Optional<StructureStart>> starts = new ConcurrentHashMap<>();
 	private final Set<Structure> reported = ConcurrentHashMap.newKeySet();
 
@@ -63,18 +67,26 @@ final class LodStructures {
 	private record Place(int set, long chunk) {
 	}
 
-	LodStructures(final ServerLevel level, final LodSampler sampler) {
+	LodStructures(final LodSource source, final DimensionType dimension, final LodSampler sampler) {
 		this.sampler = sampler;
-		this.level = level;
-		this.generator = level.getChunkSource().getGenerator();
-		this.state = level.getChunkSource().getGeneratorState();
-		this.sets = !level.structureManager().shouldGenerateStructures() ? List.of() : this.state.possibleStructureSets().stream()
+		this.source = source;
+		this.dimension = dimension;
+		this.heights = LevelHeightAccessor.create(dimension.minY(), dimension.height());
+		this.generator = source.generator();
+		this.state = source.structureState();
+		this.sets = !source.structureManager().shouldGenerateStructures() ? List.of() : this.state.possibleStructureSets().stream()
 			.map(Holder::value)
 			.filter(set -> set.structures().stream().anyMatch(entry -> isOnSurface(entry.structure().value())))
 			.toList();
 		Map<GenerationStep.Decoration, Integer> counts = new HashMap<>();
 		// Same order as ChunkGenerator.applyBiomeDecoration.
-		level.registryAccess().lookupOrThrow(Registries.STRUCTURE).stream().forEach(structure -> this.indices.put(structure, counts.merge(structure.step(), 1, Integer::sum) - 1));
+		source.registries().lookupOrThrow(Registries.STRUCTURE).stream().forEach(structure -> this.indices.put(structure, counts.merge(structure.step(), 1, Integer::sum) - 1));
+	}
+
+	void rest() {
+		if (this.starts.size() > MAX_IDLE_STARTS) {
+			this.starts.clear();
+		}
 	}
 
 	private static boolean isOnSurface(final Structure structure) {
@@ -113,7 +125,7 @@ final class LodStructures {
 	private Optional<StructureStart> start(final Place place) {
 		try {
 			StructureStart start = this.sets.get(place.set).tryGenerateStartInChunk(
-				this.generator, this.level.registryAccess(), this.state, ChunkPos.unpack(place.chunk), this.level, this.level.getServer().getStructureTemplateManager(), this.level.dimension(),
+				this.generator, this.source.registries(), this.state, ChunkPos.unpack(place.chunk), this.heights, this.source.templates(), this.source.dimension(),
 				this.state.randomState().createClimateSampler(SamplerContext.builder().enableCaches().build())
 			);
 			if (start == null || !isOnSurface(start.getStructure())) {
@@ -141,11 +153,11 @@ final class LodStructures {
 				LodSampler.Land ground = this.sampler.land(minX, minZ, size);
 				TreeLevel land = new TreeLevel(
 					ground.ground(), ground.water(), new BlockState[size * size], size, minX, minZ, 1, this.generator.getSeaLevel(), Blocks.WATER.defaultBlockState(),
-					(x, y, z) -> this.level.getUncachedBiome(x, y, z), this.level.getSeed(), this.level, this.level.dimensionType()
+					this.source.biomes(), this.state.getLevelSeed(), this.source, this.dimension
 				);
-				BoundingBox column = new BoundingBox(box.minX(), this.level.getMinY(), box.minZ(), box.maxX(), this.level.getMaxY(), box.maxZ());
+				BoundingBox column = new BoundingBox(box.minX(), this.heights.getMinY(), box.minZ(), box.maxX(), this.heights.getMaxY(), box.maxZ());
 				place(land, () -> piece.postProcess(
-					land, this.level.structureManager(), this.generator, this.random(start.getStructure(), start.getChunkPos()), column, start.getChunkPos(), box.getCenter()
+					land, this.source.structureManager(), this.generator, this.random(start.getStructure(), start.getChunkPos()), column, start.getChunkPos(), box.getCenter()
 				));
 			}
 		}
@@ -165,7 +177,7 @@ final class LodStructures {
 	/** Seeded as in ChunkGenerator.applyBiomeDecoration. */
 	private WorldgenRandom random(final Structure structure, final ChunkPos chunk) {
 		WorldgenRandom random = new WorldgenRandom(new XoroshiroRandomSource(0L));
-		random.setFeatureSeed(random.setDecorationSeed(this.level.getSeed(), chunk.getMinBlockX(), chunk.getMinBlockZ()), this.indices.get(structure), structure.step().ordinal());
+		random.setFeatureSeed(random.setDecorationSeed(this.state.getLevelSeed(), chunk.getMinBlockX(), chunk.getMinBlockZ()), this.indices.get(structure), structure.step().ordinal());
 		return random;
 	}
 
@@ -203,7 +215,7 @@ final class LodStructures {
 	/** Builds the parts of the structures that lie in one chunk. */
 	void build(final TreeLevel land, final List<StructureStart> starts, final int chunkX, final int chunkZ) {
 		ChunkPos chunk = new ChunkPos(chunkX, chunkZ);
-		BoundingBox area = new BoundingBox(chunk.getMinBlockX(), this.level.getMinY() + 1, chunk.getMinBlockZ(), chunk.getMaxBlockX(), this.level.getMaxY(), chunk.getMaxBlockZ());
+		BoundingBox area = new BoundingBox(chunk.getMinBlockX(), this.heights.getMinY() + 1, chunk.getMinBlockZ(), chunk.getMaxBlockX(), this.heights.getMaxY(), chunk.getMaxBlockZ());
 		for (StructureStart start : starts) {
 			if (!start.getBoundingBox().intersects(area)) {
 				continue;
@@ -212,11 +224,11 @@ final class LodStructures {
 			try {
 				// Some pieces move to their height each time they are placed.
 				synchronized (start) {
-					place(land, () -> start.placeInChunk(land, this.level.structureManager(), this.generator, this.random(structure, chunk), area, chunk));
+					place(land, () -> start.placeInChunk(land, this.source.structureManager(), this.generator, this.random(structure, chunk), area, chunk));
 				}
 			} catch (RuntimeException e) {
 				if (this.reported.add(structure)) {
-					LOGGER.warn("LODs may miss parts of {}", this.level.registryAccess().lookupOrThrow(Registries.STRUCTURE).getKey(structure), e);
+					LOGGER.warn("LODs may miss parts of {}", this.source.registries().lookupOrThrow(Registries.STRUCTURE).getKey(structure), e);
 				}
 			}
 		}

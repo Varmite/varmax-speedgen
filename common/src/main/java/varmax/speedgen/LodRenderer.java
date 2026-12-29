@@ -49,6 +49,7 @@ import org.joml.Vector2f;
 import org.joml.Vector3f;
 import org.joml.Vector4f;
 import org.jspecify.annotations.Nullable;
+import org.lwjgl.system.MemoryUtil;
 import org.slf4j.Logger;
 
 /** Covers the whole world with a quadtree of tiles whose cells double in size with distance. Render thread only, except {@link Job}. */
@@ -150,7 +151,33 @@ public final class LodRenderer {
 	/** Chunks real terrain keeps covering for a while, less two at the rim so their LODs are ready when they stop. */
 	private long[] hidden = new long[MASK_CHUNKS * MASK_CHUNKS / 64];
 
-	private record World(LodSampler sampler, LodMaterials materials, Map<Key, Tile> tiles, Queue<Tile> finished) {
+	private static final class World {
+		final LodSampler sampler;
+		final LodMaterials materials = new LodMaterials();
+		final Map<Key, Tile> tiles = new HashMap<>();
+		final Queue<Tile> finished = new ConcurrentLinkedQueue<>();
+		volatile boolean closed;
+
+		World(final LodSampler sampler) {
+			this.sampler = sampler;
+		}
+
+		/** From a worker. */
+		void finish(final Tile tile) {
+			this.finished.add(tile);
+			if (this.closed) {
+				this.dropFinished();
+			}
+		}
+
+		/** Nobody will upload these any more. */
+		void dropFinished() {
+			for (Tile tile = this.finished.poll(); tile != null; tile = this.finished.poll()) {
+				if (tile.mesh != null) {
+					MemoryUtil.memFree(tile.mesh.quads());
+				}
+			}
+		}
 	}
 
 	private record Key(int level, int x, int z) {
@@ -272,6 +299,8 @@ public final class LodRenderer {
 		Arrays.fill(this.takeover, 0.0F);
 		if (this.world != null) {
 			this.world.tiles.values().forEach(LodRenderer::free);
+			this.world.closed = true;
+			this.world.dropFinished();
 		}
 		this.executor.getQueue().clear();
 		if (this.materials != null) {
@@ -282,6 +311,12 @@ public final class LodRenderer {
 		this.checkedLevel = null;
 		this.visible.clear();
 		this.drawn.clear();
+	}
+
+	/** Back to the menu, where all of it would only take up memory. */
+	public void leave() {
+		this.reset();
+		LodRemote.forget();
 	}
 
 	private static void free(final Tile tile) {
@@ -333,6 +368,10 @@ public final class LodRenderer {
 			}
 			return unused;
 		});
+		// Workers end after five idle seconds; what they share is only of use while they build.
+		if (this.executor.getPoolSize() == 0) {
+			this.world.sampler.rest();
+		}
 		this.updateMask(level, camera, minecraft.options.getEffectiveRenderDistance());
 		this.findParts(camera, chunkReach(minecraft));
 	}
@@ -524,16 +563,15 @@ public final class LodRenderer {
 	}
 
 	private static @Nullable World open(final Minecraft minecraft, final ClientLevel level) {
-		// shortcut: the seed is only known to the integrated server, so multiplayer has no LODs until the server sends it.
-		ServerLevel serverLevel = minecraft.getSingleplayerServer() == null ? null : minecraft.getSingleplayerServer().getLevel(level.dimension());
-		if (serverLevel == null || level.dimensionType().hasCeiling()) {
-			return null;
-		}
-		ServerChunkCache chunks = serverLevel.getChunkSource();
+		LodSampler sampler = level.dimensionType().hasCeiling() ? null : minecraft.getSingleplayerServer() == null ? LodRemote.open(minecraft, level, contents())
+			: minecraft.getSingleplayerServer().getLevel(level.dimension()) instanceof ServerLevel serverLevel ? sampler(serverLevel) : null;
+		return sampler == null ? null : new World(sampler);
+	}
+
+	private static @Nullable LodSampler sampler(final ServerLevel level) {
+		ServerChunkCache chunks = level.getChunkSource();
 		return chunks.getGenerator() instanceof NoiseBasedChunkGenerator generator
-			? new World(
-				new LodSampler(chunks.randomState(), generator, serverLevel.getSeed(), serverLevel.dimensionType(), serverLevel, contents()), new LodMaterials(), new HashMap<>(), new ConcurrentLinkedQueue<>()
-			)
+			? new LodSampler(chunks.randomState(), generator, level.getSeed(), level.dimensionType(), LodSource.of(level), contents())
 			: null;
 	}
 
@@ -546,6 +584,7 @@ public final class LodRenderer {
 			LodMesher.Mesh mesh = tile.mesh;
 			if (mesh != null && mesh.count() > 0) {
 				tile.buffer = RenderSystem.getDevice().createBuffer(() -> "SpeedGen LOD tile", GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER, mesh.quads());
+				MemoryUtil.memFree(mesh.quads());
 				tile.mesh = new LodMesher.Mesh(null, mesh.starts(), mesh.low(), mesh.high(), mesh.solid());
 				RenderSystem.getSequentialBuffer(PrimitiveTopology.QUADS).requestIndexCount(mesh.count() * 6);
 			}
@@ -962,7 +1001,7 @@ public final class LodRenderer {
 			} catch (RuntimeException e) {
 				LOGGER.error("Could not build LOD tile {}", key, e);
 			}
-			this.world.finished.add(this.tile);
+			this.world.finish(this.tile);
 		}
 	}
 }

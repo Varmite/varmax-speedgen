@@ -1,4 +1,5 @@
 {
+	"varmax_speedgen.other_generation": "Varmax SpeedGen: this server generates its world differently, so distant terrain stays off here.",
 	"varmax_speedgen.options.page": "Distant Terrain",
 	"varmax_speedgen.options.enabled": "Show Distant Terrain",
 	"varmax_speedgen.options.enabled.tooltip": "Draws the land beyond your render distance.",

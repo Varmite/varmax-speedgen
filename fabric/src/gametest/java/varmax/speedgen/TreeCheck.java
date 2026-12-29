@@ -1,5 +1,8 @@
 package varmax.speedgen;
 
+import net.minecraft.world.level.chunk.ChunkAccess;
+import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
+import java.util.Arrays;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
@@ -8,6 +11,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.function.Predicate;
 import java.util.stream.IntStream;
+import net.minecraft.client.Minecraft;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.HolderSet;
 import net.minecraft.core.registries.Registries;
@@ -280,9 +284,111 @@ public final class TreeCheck {
 		}).max(Comparator.comparingInt(found -> found[3])).orElseThrow();
 	}
 
+	/** Tiles worked out from a server's answer must be the ones its own level gives, down to every tree and house. */
+	public static void compareRemote(final ServerLevel level, final Minecraft minecraft) {
+		LodSampler real = sampler(level);
+		LodSampler remote = LodRemote.open(minecraft, minecraft.level, LodTrees.Contents.ALL);
+		// Holds up the game meanwhile, which a server only waits 30 seconds for.
+		int blocks = IntStream.range(0, 48).parallel().map(i -> {
+			int step = 1 << i % 4;
+			int originX = (i * 7 % 13 - 6) * 512;
+			int originZ = (i * 5 % 11 - 5) * 512;
+			LodSampler.Tile a = real.sample(originX, originZ, step);
+			LodSampler.Tile b = remote.sample(originX, originZ, step);
+			boolean same = Arrays.equals(a.ground(), b.ground()) && Arrays.equals(a.water(), b.water()) && Arrays.equals(a.surface(), b.surface())
+				&& Arrays.deepEquals(a.growth().runs(), b.growth().runs()) && a.growth().models().equals(b.growth().models());
+			if (!same) {
+				throw new AssertionError("Step " + step + " tile at " + originX + " " + originZ + " differs from the server's");
+			}
+			return a.growth().models().size();
+		}).sum();
+		System.out.printf("[speedgen] 48 tiles of %s are the same as on the server, with %d small blocks%n", level.dimension().identifier(), blocks);
+	}
+
+	/** Where to stand and how to turn for the clearest view of a place: x, y, z, yaw. */
+	private static int[] viewpoint(final ServerLevel level, final int[] place) {
+		int[] best = null;
+		int lowest = Integer.MAX_VALUE;
+		for (int yaw = 0; yaw < 360; yaw += 30) {
+			int highest = 0;
+			double toX = -Math.sin(Math.toRadians(yaw));
+			double toZ = Math.cos(Math.toRadians(yaw));
+			for (int distance = 30; distance <= 110; distance += 10) {
+				highest = Math.max(highest, level.getChunkSource().getGenerator().getFirstFreeHeight(
+					place[0] - (int)(toX * distance), place[2] - (int)(toZ * distance), Heightmap.Types.WORLD_SURFACE_WG, level, level.getChunkSource().randomState()
+				));
+			}
+			if (highest < lowest) {
+				lowest = highest;
+				best = new int[]{place[0] - (int)(toX * 100), Math.max(highest + 12, place[1] + 5), place[2] - (int)(toZ * 100), yaw};
+			}
+		}
+		return best;
+	}
+
+	/** The places with the most overhanging rock, and how much of what LODs say about air under rock is true. */
+	public static List<int[]> findOverhangs(final ServerLevel level) {
+		LodSampler sampler = sampler(level);
+		List<int[]> places = new ArrayList<>();
+		for (int i = 0; i < 144; i++) {
+			int originX = (i % 12 - 6) * 256;
+			int originZ = (i / 12 - 6) * 256;
+			LodSampler.Tile tile = sampler.sample(originX, originZ, 4);
+			int count = 0;
+			long sumX = 0;
+			long sumY = 0;
+			long sumZ = 0;
+			for (Int2ObjectMap.Entry<LodSampler.Overhang> entry : tile.overhangs().int2ObjectEntrySet()) {
+				int x = entry.getIntKey() / (LodSampler.CELLS + 2 * tile.border()) - tile.border();
+				int z = entry.getIntKey() % (LodSampler.CELLS + 2 * tile.border()) - tile.border();
+				if (x >= 0 && z >= 0 && x < LodSampler.CELLS && z < LodSampler.CELLS && tile.water()[entry.getIntKey()] == LodSampler.NO_GROUND) {
+					count++;
+					sumX += x;
+					sumY += entry.getValue().rock()[0].bottom();
+					sumZ += z;
+				}
+			}
+			if (count > 0) {
+				places.add(new int[]{originX + (int)(sumX * 4 / count), (int)(sumY / count), originZ + (int)(sumZ * 4 / count), count});
+			}
+		}
+		places.sort(Comparator.comparingInt(place -> -place[3]));
+		List<int[]> best = List.copyOf(places.subList(0, Math.min(4, places.size())));
+		for (int[] place : best) {
+			int originX = Math.floorDiv(place[0], 64) * 64;
+			int originZ = Math.floorDiv(place[2], 64) * 64;
+			LodSampler.Tile tile = sampler.sample(originX, originZ, 1);
+			int right = 0;
+			int total = 0;
+			int columns = 0;
+			int floors = 0;
+			for (int x = 0; x < 64; x++) {
+				for (int z = 0; z < 64; z++) {
+					LodSampler.Overhang overhang = tile.overhangs().get(tile.index(x, z));
+					if (overhang == null) {
+						continue;
+					}
+					columns++;
+					ChunkAccess chunk = level.getChunk(originX + x >> 4, originZ + z >> 4);
+					BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+					floors += chunk.getBlockState(pos.set(originX + x, overhang.floor(), originZ + z)).isAir() ? 0 : 1;
+					for (int y = overhang.floor() + 1; y <= tile.ground()[tile.index(x, z)]; y++) {
+						int at = y;
+						boolean rock = Arrays.stream(overhang.rock()).anyMatch(run -> run.bottom() <= at && run.top() > at);
+						boolean solid = chunk.getBlockState(pos.set(originX + x, y, originZ + z)).isCollisionShapeFullBlock(level, pos);
+						total++;
+						right += rock == solid ? 1 : 0;
+					}
+				}
+			}
+			System.out.printf("[speedgen] overhangs at %d %d %d: %d columns, %d %% of their blocks and %d %% of their floors as in real chunks%n", place[0], place[1], place[2], columns, right * 100 / Math.max(1, total), floors * 100 / Math.max(1, columns));
+		}
+		return best.stream().map(place -> viewpoint(level, place)).toList();
+	}
+
 	private static LodSampler sampler(final ServerLevel level) {
 		return new LodSampler(
-			level.getChunkSource().randomState(), (NoiseBasedChunkGenerator)level.getChunkSource().getGenerator(), level.getSeed(), level.dimensionType(), level, LodTrees.Contents.ALL
+			level.getChunkSource().randomState(), (NoiseBasedChunkGenerator)level.getChunkSource().getGenerator(), level.getSeed(), level.dimensionType(), LodSource.of(level), LodTrees.Contents.ALL
 		);
 	}
 
