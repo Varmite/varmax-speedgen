@@ -9,6 +9,8 @@
 - It runs about ~4.5x faster than Distant Horizons in terms of framerate when fully generated
 - World generation speed is also significantly faster: VSG vs DH Surface Only ~3.5x faster, VSG vs DH Full Quality ~7.9x faster
 - Reloading world chunks is also faster, at a speed of about ~2.1x faster than Distant Horizons
+**- Total Average FPS at 1440p with my specs on VSG: 70.7 fps
+- Total Average FPS at 1440p with my specs on DH: 14.2 fps**
 
 I haven't made any tests on Vulkan because my iGPU literally doesn't support it, so please have mercy if it doesn't work properly. I'm saving for a 9060 xt 16gb :D
 
