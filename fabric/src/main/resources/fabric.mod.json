@@ -5,6 +5,7 @@
 	"name": "Varmax SpeedGen",
 	"description": "Draws distant terrain straight from the world seed's noise, without generating chunks.",
 	"icon": "assets/varmax_speedgen/icon.png",
+	"license": "Apache-2.0",
 	"environment": "*",
 	"entrypoints": {
 		"preLaunch": ["varmax.speedgen.fabric.SodiumCheck"],
