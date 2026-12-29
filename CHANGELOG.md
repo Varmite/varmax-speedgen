@@ -1,4 +1,7 @@
 **Added**
-- Decreased memory usage
-- Increase LOD accuracy to real chunks, making cliff overhangs better looking and not long disgusting cuboids.
-- Dedicated server-side support
+- Real chunks now dissolve into LODs for the transition
+- Zooming in sharpens the spot you're aiming at first, at full block detail
+- End islands now have their real shape
+- Small floating End islands now show up in LODs
+- End cities are visible from much further away
+- Bug fixes
