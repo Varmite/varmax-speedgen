@@ -1,0 +1,20 @@
+{
+	"targets": { "edges": {} },
+	"passes": [
+		{
+			"vertex_shader": "minecraft:core/screentriangle",
+			"fragment_shader": "varmax_speedgen:post/anti_aliasing",
+			"inputs": [
+				{ "sampler_name": "In", "target": "minecraft:main", "bilinear": true },
+				{ "sampler_name": "Depth", "target": "minecraft:main", "use_depth_buffer": true }
+			],
+			"output": "edges"
+		},
+		{
+			"vertex_shader": "minecraft:core/screentriangle",
+			"fragment_shader": "varmax_speedgen:post/anti_aliasing_apply",
+			"inputs": [{ "sampler_name": "In", "target": "edges" }],
+			"output": "minecraft:main"
+		}
+	]
+}

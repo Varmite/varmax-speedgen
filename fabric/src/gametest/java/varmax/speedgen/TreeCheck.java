@@ -1,0 +1,328 @@
+package varmax.speedgen;
+
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.function.Predicate;
+import java.util.stream.IntStream;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.HolderSet;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.tags.BiomeTags;
+import net.minecraft.tags.BlockTags;
+import net.minecraft.tags.FluidTags;
+import net.minecraft.world.level.block.LiquidBlock;
+import net.minecraft.tags.StructureTags;
+import net.minecraft.world.level.EmptyBlockGetter;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.biome.Biomes;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.levelgen.Heightmap;
+import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
+import net.minecraft.world.level.levelgen.structure.BuiltinStructures;
+import net.minecraft.world.level.levelgen.structure.Structure;
+
+/** Compares LOD trees with the ones the server really generated. Lives here to see the sampler's internals. */
+public final class TreeCheck {
+	public static int[] findForest(final ServerLevel level) {
+		BlockPos found = level.findClosestBiome3d(biome -> biome.is(BiomeTags.IS_FOREST), new BlockPos(0, 80, 0), 6400, 32, 64).getFirst();
+		level.getChunk(found);
+		return new int[]{found.getX(), level.getHeight(Heightmap.Types.WORLD_SURFACE, found.getX(), found.getZ()), found.getZ()};
+	}
+
+	public static void compareForests(final ServerLevel level) {
+		int real = 0;
+		int same = 0;
+		for (ResourceKey<Biome> biome : List.of(Biomes.FOREST, Biomes.BIRCH_FOREST, Biomes.TAIGA, Biomes.SAVANNA, Biomes.DARK_FOREST)) {
+			for (int start = 0; start < 3; start++) {
+				BlockPos found = level.findClosestBiome3d(holder -> holder.is(biome), new BlockPos(start * 3000, 80, start * 3000), 6400, 32, 64).getFirst();
+				int[] result = compare(level, biome.identifier().getPath(), found.getX() >> 6 << 6, found.getZ() >> 6 << 6);
+				// Crowded dark forests grow differently in vanilla too, depending on which chunk generates first.
+				if (biome != Biomes.DARK_FOREST) {
+					real += result[0];
+					same += result[1];
+				}
+			}
+		}
+		comparePlants(level);
+		System.out.printf("[speedgen] %d of %d real logs are in the same place in LODs%n", same, real);
+		// Vanilla itself only repeats about 56 % when the chunks generate in the opposite order.
+		if (same < real * 0.6) {
+			throw new AssertionError("LOD trees do not match the generated ones");
+		}
+	}
+
+	/** Seagrass, kelp and corals: how many of the real ones LODs have at the same block. */
+	private static void comparePlants(final ServerLevel level) {
+		int real = 0;
+		int same = 0;
+		for (ResourceKey<Biome> biome : List.of(Biomes.OCEAN, Biomes.COLD_OCEAN, Biomes.WARM_OCEAN, Biomes.RIVER)) {
+			BlockPos found = level.findClosestBiome3d(holder -> holder.is(biome), new BlockPos(0, 60, 0), 6400, 32, 64).getFirst();
+			int originX = found.getX() >> 6 << 6;
+			int originZ = found.getZ() >> 6 << 6;
+			LodSampler.Tile tile = sampler(level).sample(originX, originZ, 1);
+			int before = real;
+			int sameBefore = same;
+			for (int x = originX; x < originX + 64; x++) {
+				for (int z = originZ; z < originZ + 64; z++) {
+					level.getChunk(x >> 4, z >> 4);
+					for (int y = level.getHeight(Heightmap.Types.OCEAN_FLOOR, x, z); y < level.getSeaLevel(); y++) {
+						BlockState state = level.getBlockState(new BlockPos(x, y, z));
+						if (!state.getFluidState().isEmpty() && !state.is(Blocks.WATER)) {
+							real++;
+							BlockState lod = tile.growth().models().get(BlockPos.asLong(x, y, z));
+							same += lod != null && lod.is(state.getBlock()) ? 1 : 0;
+						}
+					}
+				}
+			}
+			System.out.printf("[speedgen] %s: %d real plant blocks, %d in LODs, %d the same%n", biome.identifier().getPath(), real - before, tile.growth().models().size(), same - sameBefore);
+		}
+		if (same < real * 0.6) {
+			throw new AssertionError("LOD water plants do not match the generated ones");
+		}
+	}
+
+	public static int[] findVillage(final ServerLevel level) {
+		BlockPos found = level.findNearestMapStructure(StructureTags.VILLAGE, BlockPos.ZERO, 100, false);
+		level.getChunk(found);
+		return new int[]{found.getX(), level.getHeight(Heightmap.Types.WORLD_SURFACE, found.getX(), found.getZ()), found.getZ()};
+	}
+
+	/** Buildings of villages, and grass and flowers in meadows: how many of the real blocks LODs have in the same place. */
+	public static void compareDetails(final ServerLevel level) {
+		int[] village = findVillage(level);
+		boolean fits = true;
+		for (int i = 0; i < 4; i++) {
+			fits &= compareBlocks(level, "village", (village[0] >> 6) - (i & 1) << 6, (village[2] >> 6) - (i >> 1) << 6, state -> state.is(BlockTags.PLANKS) || state.is(BlockTags.STAIRS)
+				|| state.is(BlockTags.SLABS) || state.is(BlockTags.FENCES) || state.is(BlockTags.DOORS) || state.is(BlockTags.WALLS) || state.is(Blocks.COBBLESTONE) || state.is(Blocks.GLASS_PANE)
+				|| state.is(Blocks.WALL_TORCH) || state.is(Blocks.TORCH), 0.7);
+		}
+		for (ResourceKey<Biome> biome : List.of(Biomes.PLAINS, Biomes.FLOWER_FOREST, Biomes.SAVANNA, Biomes.DESERT)) {
+			BlockPos found = level.findClosestBiome3d(holder -> holder.is(biome), new BlockPos(0, 80, 0), 6400, 32, 64).getFirst();
+			fits &= compareBlocks(level, biome.identifier().getPath(), found.getX() >> 6 << 6, found.getZ() >> 6 << 6, state -> !state.isAir() && state.getFluidState().isEmpty()
+				&& state.getCollisionShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO).isEmpty() && !state.is(Blocks.SNOW), 0.5);
+		}
+		if (!fits) {
+			throw new AssertionError("LOD structures or plants do not match the generated ones");
+		}
+	}
+
+	/** Everything built out of anything but plain ground and plants, for one structure of each kind; returns where they are. */
+	public static List<int[]> compareStructures(final ServerLevel level) {
+		List<ResourceKey<Structure>> structures = level.dimension() == Level.END ? List.of(BuiltinStructures.END_CITY) : List.of(
+			BuiltinStructures.DESERT_PYRAMID, BuiltinStructures.JUNGLE_TEMPLE, BuiltinStructures.SWAMP_HUT, BuiltinStructures.PILLAGER_OUTPOST, BuiltinStructures.IGLOO,
+			BuiltinStructures.WOODLAND_MANSION, BuiltinStructures.SHIPWRECK, BuiltinStructures.OCEAN_MONUMENT, BuiltinStructures.OCEAN_RUIN_COLD, BuiltinStructures.RUINED_PORTAL_STANDARD
+		);
+		List<int[]> places = new ArrayList<>();
+		List<String> wrong = new ArrayList<>();
+		for (ResourceKey<Structure> key : structures) {
+			String name = key.identifier().getPath();
+			var found = level.getChunkSource().getGenerator().findNearestMapStructure(
+				level, HolderSet.direct(level.registryAccess().lookupOrThrow(Registries.STRUCTURE).getOrThrow(key)), BlockPos.ZERO, 100, false
+			);
+			if (found == null) {
+				System.out.printf("[speedgen] no %s near spawn%n", name);
+				continue;
+			}
+			BlockPos pos = found.getFirst();
+			boolean fits = compareBlocks(level, name, pos.getX() - 24, pos.getZ() - 24, state -> !state.getCollisionShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO).isEmpty()
+				&& !state.is(BlockTags.LEAVES) && !state.is(BlockTags.LOGS) && !state.is(BlockTags.DIRT) && !state.is(Blocks.GRASS_BLOCK) && !state.is(Blocks.AZALEA) && !state.is(BlockTags.BASE_STONE_OVERWORLD) && !state.is(BlockTags.SAND) && !state.is(BlockTags.ICE)
+				&& !state.is(Blocks.SNOW) && !state.is(Blocks.SNOW_BLOCK) && !state.is(Blocks.GRAVEL) && !state.is(Blocks.CACTUS) && !state.is(Blocks.BAMBOO), 0.7);
+			if (!fits) {
+				wrong.add(name);
+			}
+			places.add(new int[]{pos.getX(), level.getHeight(Heightmap.Types.WORLD_SURFACE, pos.getX(), pos.getZ()), pos.getZ()});
+		}
+		System.out.printf("[speedgen] structures that differ: %s%n", wrong);
+		if (!wrong.isEmpty()) {
+			throw new AssertionError("LOD structures do not match the generated ones: " + wrong);
+		}
+		return places;
+	}
+
+	private static boolean compareBlocks(final ServerLevel level, final String name, final int originX, final int originZ, final Predicate<BlockState> wanted, final double share) {
+		LodSampler.Tile tile = sampler(level).sample(originX, originZ, 1);
+		int real = 0;
+		int same = 0;
+		int lod = (int)tile.growth().models().values().stream().filter(wanted).count();
+		TreeMap<String, Integer> missing = new TreeMap<>();
+		for (int x = 0; x < 64; x++) {
+			for (int z = 0; z < 64; z++) {
+				BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos(originX + x, 0, originZ + z);
+				level.getChunk(pos);
+				LodTrees.Run[] runs = tile.growth().runs() == null ? null : tile.growth().runs()[(x + 1) * LodMesher.SIZE + z + 1];
+				for (LodTrees.Run run : runs == null ? new LodTrees.Run[0] : runs) {
+					lod += wanted.test(run.state()) ? run.top() - run.bottom() : 0;
+				}
+				for (int y = tile.ground()[tile.index(x, z)] + 1; y <= level.getHeight(Heightmap.Types.WORLD_SURFACE, pos.getX(), pos.getZ()); y++) {
+					BlockState state = level.getBlockState(pos.setY(y));
+					if (!wanted.test(state)) {
+						continue;
+					}
+					real++;
+					BlockState built = tile.growth().models().get(pos.asLong());
+					for (LodTrees.Run run : runs == null ? new LodTrees.Run[0] : runs) {
+						built = run.bottom() <= y && y < run.top() ? run.state() : built;
+					}
+					if (built != null && built.is(state.getBlock())) {
+						same++;
+					} else {
+						missing.merge(state.getBlock().getDescriptionId() + (built == null ? "" : " as " + built.getBlock().getDescriptionId()), 1, Integer::sum);
+					}
+				}
+			}
+		}
+		System.out.printf("[speedgen] %s: %d real small or built blocks, %d in LODs, %d the same; missing %s%n", name, real, lod, same, missing);
+		// A few ores and mushrooms next to a buried structure say nothing about it.
+		return real - same < 10 || same >= real * share;
+	}
+
+	/** The topmost cube or water of every column, without trees and small blocks: how much of the bare land is as in real chunks. */
+	public static void compareLand(final ServerLevel level) {
+		int same = 0;
+		int columns = 0;
+		TreeMap<String, Integer> all = new TreeMap<>();
+		for (ResourceKey<Biome> biome : List.of(
+			Biomes.PLAINS, Biomes.FOREST, Biomes.TAIGA, Biomes.SWAMP, Biomes.RIVER, Biomes.BEACH, Biomes.DESERT, Biomes.ERODED_BADLANDS, Biomes.BADLANDS, Biomes.WINDSWEPT_HILLS, Biomes.JAGGED_PEAKS,
+			Biomes.SNOWY_SLOPES, Biomes.STONY_PEAKS, Biomes.FROZEN_OCEAN, Biomes.OCEAN, Biomes.JUNGLE, Biomes.MUSHROOM_FIELDS, Biomes.ICE_SPIKES
+		)) {
+			var found = level.findClosestBiome3d(holder -> holder.is(biome), new BlockPos(0, 80, 0), 12800, 32, 64);
+			if (found == null) {
+				continue;
+			}
+			int originX = found.getFirst().getX() >> 6 << 6;
+			int originZ = found.getFirst().getZ() >> 6 << 6;
+			LodSampler.Tile tile = sampler(level).sample(originX, originZ, 1);
+			TreeMap<String, Integer> wrong = new TreeMap<>();
+			int heights = 0;
+			int right = 0;
+			for (int x = 0; x < 64; x++) {
+				for (int z = 0; z < 64; z++) {
+					int index = tile.index(x, z);
+					BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos(originX + x, 0, originZ + z);
+					level.getChunk(pos);
+					pos.setY(level.getHeight(Heightmap.Types.WORLD_SURFACE, pos.getX(), pos.getZ()) - 1);
+					BlockState real = level.getBlockState(pos);
+					while (pos.getY() > level.getMinY() && !real.is(Blocks.POWDER_SNOW) && !(real.getBlock() instanceof LiquidBlock) && (real.is(BlockTags.LEAVES) || real.is(BlockTags.LOGS) || !real.isCollisionShapeFullBlock(EmptyBlockGetter.INSTANCE, BlockPos.ZERO))) {
+						if (real.getFluidState().is(FluidTags.WATER)) {
+							real = Blocks.WATER.defaultBlockState();
+							break;
+						}
+						real = level.getBlockState(pos.move(0, -1, 0));
+					}
+					real = real.is(Blocks.ICE) ? Blocks.WATER.defaultBlockState() : real;
+					int top = tile.ground()[index];
+					BlockState lod = tile.surface()[index] == null ? Blocks.STONE.defaultBlockState() : tile.surface()[index];
+					if (tile.water()[index] != LodSampler.NO_GROUND) {
+						top = tile.water()[index] - 1;
+						lod = Blocks.WATER.defaultBlockState();
+					}
+					LodTrees.Run[] runs = tile.growth().runs() == null ? null : tile.growth().runs()[(x + 1) * LodMesher.SIZE + z + 1];
+					for (LodTrees.Run run : runs == null ? new LodTrees.Run[0] : runs) {
+						if (run.top() - 1 > top && !run.state().is(BlockTags.LEAVES) && !run.state().is(BlockTags.LOGS)) {
+							top = run.top() - 1;
+							lod = run.state();
+						}
+					}
+					heights += top == pos.getY() ? 1 : 0;
+					if (top == pos.getY() && lod.is(real.getBlock())) {
+						right++;
+					} else {
+						String kind = real.getBlock().getDescriptionId().substring(16) + (lod.is(real.getBlock()) ? "" : "<-" + lod.getBlock().getDescriptionId().substring(16)) + (top == pos.getY() ? "" : top > pos.getY() ? " lower" : " higher");
+						wrong.merge(kind, 1, Integer::sum);
+						all.merge(kind, 1, Integer::sum);
+					}
+				}
+			}
+			same += right;
+			columns += 4096;
+			System.out.printf("[speedgen] land %s: %.1f%% same height, %.1f%% same block too; %s%n", biome.identifier().getPath(), heights / 40.96, right / 40.96, most(wrong, 8));
+		}
+		System.out.printf("[speedgen] land overall: %.1f%% the same; real<-LOD %s%n", same * 100.0 / columns, most(all, 25));
+		if (same < columns * 0.95) {
+			throw new AssertionError("LOD land does not match the generated one");
+		}
+	}
+
+	private static String most(final TreeMap<String, Integer> counts, final int limit) {
+		return counts.entrySet().stream().sorted((a, b) -> b.getValue() - a.getValue()).limit(limit).map(entry -> entry.getKey() + "=" + entry.getValue()).toList().toString();
+	}
+
+	/** The middle of the tile with the most dry land below the sea, such as a ravine. */
+	public static int[] findDryHole(final ServerLevel level) {
+		LodSampler sampler = sampler(level);
+		return IntStream.range(0, 400).parallel().mapToObj(i -> {
+			int originX = (i % 20 - 10) * 256;
+			int originZ = (i / 20 - 10) * 256;
+			LodSampler.Tile tile = sampler.sample(originX, originZ, 4);
+			int count = 0;
+			long sumX = 0;
+			long sumZ = 0;
+			for (int x = 0; x < 64; x++) {
+				for (int z = 0; z < 64; z++) {
+					int index = tile.index(x, z);
+					if (tile.water()[index] == LodSampler.NO_GROUND && tile.ground()[index] < level.getSeaLevel() - 6) {
+						count++;
+						sumX += x;
+						sumZ += z;
+					}
+				}
+			}
+			return new int[]{originX + (int)(sumX * 4 / Math.max(1, count)), level.getSeaLevel(), originZ + (int)(sumZ * 4 / Math.max(1, count)), count};
+		}).max(Comparator.comparingInt(found -> found[3])).orElseThrow();
+	}
+
+	private static LodSampler sampler(final ServerLevel level) {
+		return new LodSampler(
+			level.getChunkSource().randomState(), (NoiseBasedChunkGenerator)level.getChunkSource().getGenerator(), level.getSeed(), level.dimensionType(), level, LodTrees.Contents.ALL
+		);
+	}
+
+	private static int[] compare(final ServerLevel level, final String name, final int originX, final int originZ) {
+		LodSampler.Tile tile = sampler(level).sample(originX, originZ, 1);
+		Set<BlockPos> real = new HashSet<>();
+		Set<BlockPos> grown = new HashSet<>();
+		TreeMap<Integer, Integer> groundErrors = new TreeMap<>();
+		int biomeErrors = 0;
+		for (int x = 0; x < 64; x++) {
+			for (int z = 0; z < 64; z++) {
+				LodTrees.Run[] runs = tile.growth().runs() == null ? null : tile.growth().runs()[(x + 1) * LodMesher.SIZE + z + 1];
+				for (LodTrees.Run run : runs == null ? new LodTrees.Run[0] : runs) {
+					for (int y = run.bottom(); y < run.top() && run.state().is(BlockTags.LOGS); y++) {
+						grown.add(new BlockPos(originX + x, y, originZ + z));
+					}
+				}
+				BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos(originX + x, 0, originZ + z);
+				level.getChunk(pos);
+				pos.setY(level.getHeight(Heightmap.Types.OCEAN_FLOOR, pos.getX(), pos.getZ()) - 1);
+				for (BlockState state = level.getBlockState(pos); !state.is(BlockTags.DIRT) && !state.is(BlockTags.BASE_STONE_OVERWORLD) && !state.is(BlockTags.SAND) && pos.getY() > 30; state = level.getBlockState(pos)) {
+					if (state.is(BlockTags.LOGS)) {
+						real.add(pos.immutable());
+					}
+					pos.move(0, -1, 0);
+				}
+				groundErrors.merge(Math.clamp((pos.getY() - tile.ground()[tile.index(x, z)] + (level.getBlockState(pos.above()).is(Blocks.GRASS_BLOCK) ? 1 : 0)) / 2, -4, 4), 1, Integer::sum);
+				biomeErrors += level.getBiome(pos) == tile.biomes()[tile.index(x, z)] ? 0 : 1;
+			}
+		}
+		Set<BlockPos> both = new HashSet<>(real);
+		both.retainAll(grown);
+		Set<Long> realColumns = new HashSet<>();
+		Set<Long> grownColumns = new HashSet<>();
+		real.forEach(pos -> realColumns.add(BlockPos.asLong(pos.getX(), 0, pos.getZ())));
+		grown.forEach(pos -> grownColumns.add(BlockPos.asLong(pos.getX(), 0, pos.getZ())));
+		int columns = realColumns.size();
+		realColumns.retainAll(grownColumns);
+		System.out.printf("[speedgen] %s: %d real logs, %d LOD logs, %d same block; %d real trunk columns, %d LOD, %d same; ground error in 2-block steps %s; %d biome errors%n",
+			name, real.size(), grown.size(), both.size(), columns, grownColumns.size(), realColumns.size(), groundErrors, biomeErrors);
+		return new int[]{real.size(), both.size()};
+	}
+}

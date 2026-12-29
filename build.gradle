@@ -1,0 +1,21 @@
+// common/ holds everything that is not loader specific, compiled directly into each loader's jar.
+subprojects {
+	apply plugin: 'java'
+	base.archivesName = "varmax-speedgen-${project.name}-${minecraft_version}"
+
+	sourceSets.main {
+		java.srcDir rootProject.file('common/src/main/java')
+		resources.srcDir rootProject.file('common/src/main/resources')
+	}
+
+	tasks.withType(JavaCompile).configureEach {
+		options.release = 25
+		options.encoding = 'UTF-8'
+	}
+
+	processResources {
+		def props = [version: project.version, minecraft_version: minecraft_version, loader_version: loader_version, sodium_version: sodium_version]
+		inputs.properties props
+		filesMatching('fabric.mod.json') { expand props }
+	}
+}

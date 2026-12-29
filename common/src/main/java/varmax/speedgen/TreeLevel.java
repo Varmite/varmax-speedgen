@@ -1,0 +1,386 @@
+package varmax.speedgen;
+
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
+import java.util.Arrays;
+import java.util.List;
+import java.util.function.Predicate;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Holder;
+import net.minecraft.core.RegistryAccess;
+import net.minecraft.core.particles.ParticleOptions;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerChunkCache;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.sounds.SoundEvent;
+import net.minecraft.sounds.SoundSource;
+import net.minecraft.tags.BlockTags;
+import net.minecraft.util.RandomSource;
+import net.minecraft.world.Difficulty;
+import net.minecraft.world.DifficultyInstance;
+import net.minecraft.world.attribute.EnvironmentAttributeReader;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.flag.FeatureFlagSet;
+import net.minecraft.world.flag.FeatureFlags;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.EmptyBlockGetter;
+import net.minecraft.world.level.WorldGenLevel;
+import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.biome.BiomeResolver;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.PathBlock;
+import net.minecraft.world.level.block.FarmlandBlock;
+import net.minecraft.world.level.block.LiquidBlock;
+import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.border.WorldBorder;
+import net.minecraft.world.level.chunk.ChunkAccess;
+import net.minecraft.world.level.chunk.ChunkSource;
+import net.minecraft.world.level.chunk.ProtoChunk;
+import net.minecraft.world.level.chunk.UpgradeData;
+import net.minecraft.world.level.chunk.status.ChunkStatus;
+import net.minecraft.world.level.dimension.DimensionType;
+import net.minecraft.world.level.entity.EntityTypeTest;
+import net.minecraft.world.level.gameevent.GameEvent;
+import net.minecraft.world.level.levelgen.Heightmap;
+import net.minecraft.world.level.lighting.LevelLightEngine;
+import net.minecraft.world.level.material.Fluid;
+import net.minecraft.world.level.material.FluidState;
+import net.minecraft.world.level.storage.LevelData;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.ticks.BlackholeTickAccess;
+import net.minecraft.world.ticks.LevelTickAccess;
+import org.jspecify.annotations.Nullable;
+
+/** Just enough of a level for features and structures: LOD columns below, and the blocks they place above. One per tile, one thread. */
+final class TreeLevel implements WorldGenLevel {
+	final Long2ObjectOpenHashMap<BlockState> blocks = new Long2ObjectOpenHashMap<>();
+	/** Those of them that belong to structures. */
+	final LongOpenHashSet built = new LongOpenHashSet();
+	/** Set while structures are placed: unlike features, they also replace the ground itself. */
+	boolean building;
+	private final int[] ground;
+	/** Exclusive top of the fluid on each cell, or NO_GROUND. */
+	private final int[] water;
+	private final BlockState[] surface;
+	private final int size;
+	private final int minX;
+	private final int minZ;
+	private final int step;
+	private final int seaLevel;
+	private final BlockState fluid;
+	private final BiomeResolver biomes;
+	private final long seed;
+	private final @Nullable ServerLevel level;
+	private final DimensionType dimension;
+	/** Highest placed block per block column, with and without leaves. */
+	private final int[] placed;
+	private final int[] placedNoLeaves;
+	private @Nullable ChunkAccess scratch;
+
+	TreeLevel(
+		final int[] ground, final int[] water, final BlockState[] surface, final int size, final int minX, final int minZ, final int step, final int seaLevel, final BlockState fluid,
+		final BiomeResolver biomes, final long seed, final @Nullable ServerLevel level, final DimensionType dimension
+	) {
+		this.ground = ground;
+		this.water = water;
+		this.surface = surface;
+		this.size = size;
+		this.minX = minX;
+		this.minZ = minZ;
+		this.step = step;
+		this.seaLevel = seaLevel;
+		this.fluid = fluid;
+		this.biomes = biomes;
+		this.seed = seed;
+		this.level = level;
+		this.dimension = dimension;
+		this.placed = new int[size * step * size * step];
+		Arrays.fill(this.placed, Integer.MIN_VALUE);
+		this.placedNoLeaves = this.placed.clone();
+	}
+
+	private int cell(final int x, final int z) {
+		return Math.clamp(Math.floorDiv(x - this.minX, this.step), 0, this.size - 1) * this.size + Math.clamp(Math.floorDiv(z - this.minZ, this.step), 0, this.size - 1);
+	}
+
+	private int column(final int x, final int z) {
+		int width = this.size * this.step;
+		int column = x - this.minX;
+		int row = z - this.minZ;
+		return column < 0 || row < 0 || column >= width || row >= width ? -1 : column * width + row;
+	}
+
+	@Override
+	public BlockState getBlockState(final BlockPos pos) {
+		BlockState state = this.blocks.get(pos.asLong());
+		if (state != null) {
+			return state;
+		}
+		int cell = this.cell(pos.getX(), pos.getZ());
+		int top = this.ground[cell];
+		if (top == LodSampler.NO_GROUND || pos.getY() > top) {
+			return top != LodSampler.NO_GROUND && pos.getY() < this.water[cell] ? this.fluid : Blocks.AIR.defaultBlockState();
+		}
+		return pos.getY() == top && this.surface[cell] != null ? this.surface[cell] : Blocks.STONE.defaultBlockState();
+	}
+
+	@Override
+	public boolean setBlock(final BlockPos pos, final BlockState state, final @Block.UpdateFlags int updateFlags, final int updateLimit) {
+		int cell = this.cell(pos.getX(), pos.getZ());
+		if (this.ground[cell] != LodSampler.NO_GROUND && pos.getY() <= this.ground[cell]) {
+			boolean sampled = Math.floorMod(pos.getX() - this.minX, this.step) == 0 && Math.floorMod(pos.getZ() - this.minZ, this.step) == 0;
+			// Village paths, farmland and floors. The sampler shares this array, so the ground takes on their look.
+			// Also gravel, clay and podzol, but on coarse cells not the bit of dirt under each trunk.
+			if (sampled && pos.getY() == this.ground[cell] && this.column(pos.getX(), pos.getZ()) >= 0 && coversGround(state) && (this.building || this.step == 1 || !state.is(Blocks.DIRT))) {
+				this.surface[cell] = state;
+			}
+			return true;
+		}
+		if (state.isAir() || state == this.fluid && pos.getY() < this.water[cell]) {
+			this.blocks.remove(pos.asLong());
+			this.built.remove(pos.asLong());
+			return true;
+		}
+		this.blocks.put(pos.asLong(), state);
+		if (this.building) {
+			this.built.add(pos.asLong());
+		} else {
+			this.built.remove(pos.asLong());
+		}
+		int column = this.column(pos.getX(), pos.getZ());
+		if (column >= 0) {
+			if (state.is(BlockTags.BLOCKS_MOTION_IN_HEIGHTMAP)) {
+				this.placed[column] = Math.max(this.placed[column], pos.getY());
+			}
+			if (state.is(BlockTags.BLOCKS_MOTION_IN_HEIGHTMAP_NO_LEAVES)) {
+				this.placedNoLeaves[column] = Math.max(this.placedNoLeaves[column], pos.getY());
+			}
+		}
+		return true;
+	}
+
+	private static boolean coversGround(final BlockState state) {
+		return state.getBlock() instanceof LiquidBlock || state.getBlock() instanceof PathBlock || state.getBlock() instanceof FarmlandBlock
+			|| state.isCollisionShapeFullBlock(EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
+	}
+
+	@Override
+	public int getHeight(final Heightmap.Types type, final int x, final int z) {
+		int cell = this.cell(x, z);
+		int top = this.ground[cell];
+		boolean floor = type == Heightmap.Types.OCEAN_FLOOR || type == Heightmap.Types.OCEAN_FLOOR_WG;
+		if (this.water[cell] > top && !floor) {
+			top = this.water[cell] - 1;
+		}
+		int column = this.column(x, z);
+		if (column < 0 && this.building) {
+			// Structures level themselves by all the land under them, which can lie outside this area.
+			ServerChunkCache chunks = this.getLevel().getChunkSource();
+			// The generator treats every type but WORLD_SURFACE as the floor below water.
+			Heightmap.Types closest = floor ? type : Heightmap.Types.WORLD_SURFACE_WG;
+			return chunks.getGenerator().getFirstFreeHeight(x, z, closest, this.getLevel(), chunks.randomState());
+		}
+		// The WG height maps are frozen before features run.
+		if (column >= 0 && type != Heightmap.Types.OCEAN_FLOOR_WG && type != Heightmap.Types.WORLD_SURFACE_WG) {
+			top = Math.max(top, (type == Heightmap.Types.MOTION_BLOCKING_NO_LEAVES ? this.placedNoLeaves : this.placed)[column]);
+		}
+		return top == LodSampler.NO_GROUND ? this.getMinY() : top + 1;
+	}
+
+	@Override
+	public Holder<Biome> getBiome(final int x, final int y, final int z) {
+		return this.biomes.getBiome(x, y, z);
+	}
+
+	@Override
+	public Holder<Biome> getUncachedBiome(final int x, final int y, final int z) {
+		return this.biomes.getBiome(x, y, z);
+	}
+
+	@Override
+	public FluidState getFluidState(final BlockPos pos) {
+		return this.getBlockState(pos).getFluidState();
+	}
+
+	@Override
+	public boolean isStateAtPosition(final BlockPos pos, final Predicate<BlockState> predicate) {
+		return predicate.test(this.getBlockState(pos));
+	}
+
+	@Override
+	public boolean isFluidAtPosition(final BlockPos pos, final Predicate<FluidState> predicate) {
+		return predicate.test(this.getFluidState(pos));
+	}
+
+	@Override
+	public boolean removeBlock(final BlockPos pos, final boolean movedByPiston) {
+		return this.setBlock(pos, Blocks.AIR.defaultBlockState(), 3, 0);
+	}
+
+	@Override
+	public boolean destroyBlock(final BlockPos pos, final boolean dropResources, final @Nullable Entity breaker, final int updateLimit) {
+		return this.setBlock(pos, Blocks.AIR.defaultBlockState(), 3, 0);
+	}
+
+	@Override
+	public long getSeed() {
+		return this.seed;
+	}
+
+	@Override
+	public int getSeaLevel() {
+		return this.seaLevel;
+	}
+
+	@Override
+	public DimensionType dimensionType() {
+		return this.dimension;
+	}
+
+	@Override
+	public RegistryAccess registryAccess() {
+		return this.getLevel().registryAccess();
+	}
+
+	@Override
+	public boolean hasChunk(final int chunkX, final int chunkZ) {
+		return true;
+	}
+
+	@Override
+	public long getGameTime() {
+		return 0L;
+	}
+
+	@Override
+	public long nextSubTickCount() {
+		return 0L;
+	}
+
+	@Override
+	public LevelTickAccess<Block> getBlockTicks() {
+		return BlackholeTickAccess.emptyLevelList();
+	}
+
+	@Override
+	public LevelTickAccess<Fluid> getFluidTicks() {
+		return BlackholeTickAccess.emptyLevelList();
+	}
+
+	@Override
+	public LevelLightEngine getLightEngine() {
+		return LevelLightEngine.EMPTY;
+	}
+
+	@Override
+	public FeatureFlagSet enabledFeatures() {
+		return FeatureFlags.REGISTRY.allFlags();
+	}
+
+	@Override
+	public RandomSource getRandom() {
+		return RandomSource.create(this.seed);
+	}
+
+	@Override
+	public @Nullable BlockEntity getBlockEntity(final BlockPos pos) {
+		return null;
+	}
+
+	@Override
+	public @Nullable MinecraftServer getServer() {
+		return null;
+	}
+
+	@Override
+	public boolean isClientSide() {
+		return false;
+	}
+
+	@Override
+	public int getSkyDarken() {
+		return 0;
+	}
+
+	@Override
+	public List<Entity> getEntities(final @Nullable Entity except, final AABB bounds, final Predicate<? super Entity> selector) {
+		return List.of();
+	}
+
+	@Override
+	public <T extends Entity> List<T> getEntities(final EntityTypeTest<Entity, T> type, final AABB bounds, final Predicate<? super T> selector) {
+		return List.of();
+	}
+
+	@Override
+	public List<? extends Player> players() {
+		return List.of();
+	}
+
+	@Override
+	public void playSound(final @Nullable Entity except, final BlockPos pos, final SoundEvent sound, final SoundSource source, final float volume, final float pitch) {
+	}
+
+	@Override
+	public void addParticle(final ParticleOptions particle, final double x, final double y, final double z, final double xd, final double yd, final double zd) {
+	}
+
+	@Override
+	public void levelEvent(final @Nullable Entity source, final int type, final BlockPos pos, final int data) {
+	}
+
+	@Override
+	public void gameEvent(final Holder<GameEvent> gameEvent, final Vec3 position, final GameEvent.Context context) {
+	}
+
+	@Override
+	public ChunkAccess getChunk(final int chunkX, final int chunkZ, final ChunkStatus status, final boolean loadOrGenerate) {
+		// Features only leave notes for later generation steps here, which LODs do not have.
+		if (this.scratch == null) {
+			this.scratch = new ProtoChunk(new ChunkPos(chunkX, chunkZ), UpgradeData.EMPTY, this, this.getLevel().palettedContainerFactory(), null);
+		}
+		return this.scratch;
+	}
+
+	@Override
+	public ChunkSource getChunkSource() {
+		throw unsupported();
+	}
+
+	@Override
+	public ServerLevel getLevel() {
+		if (this.level == null) {
+			throw unsupported();
+		}
+		return this.level;
+	}
+
+	@Override
+	public LevelData getLevelData() {
+		return this.getLevel().getLevelData();
+	}
+
+	@Override
+	public DifficultyInstance getCurrentDifficultyAt(final BlockPos pos) {
+		// Only for mobs of structures, which are never spawned.
+		return new DifficultyInstance(Difficulty.PEACEFUL, 0L, 0L, 0.0F);
+	}
+
+	@Override
+	public WorldBorder getWorldBorder() {
+		throw unsupported();
+	}
+
+	@Override
+	public EnvironmentAttributeReader environmentAttributes() {
+		return this.getLevel().environmentAttributes();
+	}
+
+	private static UnsupportedOperationException unsupported() {
+		return new UnsupportedOperationException("Not available while building LODs");
+	}
+}

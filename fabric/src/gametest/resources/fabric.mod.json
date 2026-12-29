@@ -1,0 +1,7 @@
+{
+	"schemaVersion": 1,
+	"id": "varmax_speedgen_test",
+	"version": "1",
+	"environment": "client",
+	"entrypoints": { "fabric-client-gametest": ["varmax.speedgen.test.LodGameTest"] }
+}

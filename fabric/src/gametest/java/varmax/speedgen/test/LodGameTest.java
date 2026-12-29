@@ -1,0 +1,322 @@
+package varmax.speedgen.test;
+
+import net.minecraft.world.level.Level;
+import java.util.List;
+import java.util.Locale;
+import net.fabricmc.fabric.api.client.gametest.v1.FabricClientGameTest;
+import net.fabricmc.fabric.api.client.gametest.v1.context.ClientGameTestContext;
+import net.fabricmc.fabric.api.client.gametest.v1.context.TestSingleplayerContext;
+import net.fabricmc.fabric.api.client.gametest.v1.screenshot.TestScreenshotOptions;
+import net.caffeinemc.mods.sodium.client.config.ConfigManager;
+import net.caffeinemc.mods.sodium.client.config.structure.OptionPage;
+import net.caffeinemc.mods.sodium.client.gui.VideoSettingsScreen;
+import net.minecraft.client.InactivityFpsLimit;
+import net.minecraft.client.TextureFilteringMethod;
+import net.minecraft.client.gui.screens.worldselection.WorldCreationUiState;
+import varmax.speedgen.LodOption;
+import varmax.speedgen.LodRenderer;
+import varmax.speedgen.TreeCheck;
+
+/** Opens a normal world (SPEEDGEN_SCENES=wide, start, speed, zoom, chunks, village, structures, ravine, land, quality, options, close or trees for the other parts), waits for LODs to cover it and takes screenshots into build/run/clientGameTest/screenshots. */
+public final class LodGameTest implements FabricClientGameTest {
+	@Override
+	public void runTest(final ClientGameTestContext context) {
+		context.runOnClient(minecraft -> {
+			minecraft.options.renderDistance().set(8);
+			minecraft.options.framerateLimit().set(260);
+			minecraft.options.enableVsync().set(false);
+			// The default drops to 30 fps after a minute without input.
+			minecraft.options.inactivityFpsLimit().set(InactivityFpsLimit.MINIMIZED);
+		});
+		try (TestSingleplayerContext world = context.worldBuilder().setUseConsistentSettings(false).adjustSettings(settings -> {
+			settings.setSeed("12345");
+			settings.setGameMode(WorldCreationUiState.SelectedGameMode.CREATIVE);
+			settings.setAllowCommands(true);
+		}).create()) {
+			world.getServer().runCommand("gamerule send_command_feedback false");
+			world.getServer().runCommand("time set noon");
+			world.getServer().runCommand("gamemode spectator @a");
+			if ("wide".equals(System.getenv("SPEEDGEN_SCENES"))) {
+				this.wide(context, world);
+				return;
+			}
+			if ("start".equals(System.getenv("SPEEDGEN_SCENES"))) {
+				this.start(context, world);
+				return;
+			}
+			if ("quality".equals(System.getenv("SPEEDGEN_SCENES"))) {
+				context.runOnClient(minecraft -> minecraft.getWindow().setWindowed(1920, 1080));
+				for (int pixels : new int[]{64, 32, 16, 8}) {
+					context.runOnClient(minecraft -> LodOption.PIXELS_PER_BLOCK.set(pixels));
+					context.waitTicks(5);
+					this.shoot(context, world, "quality" + pixels, 700, 150, 500, 160, 10);
+					System.out.printf("[speedgen] window height %d, %s%n", context.computeOnClient(minecraft -> minecraft.getWindow().getHeight()), context.computeOnClient(minecraft -> LodRenderer.INSTANCE.stats()));
+				}
+				return;
+			}
+			if ("speed".equals(System.getenv("SPEEDGEN_SCENES"))) {
+				this.speed(context, world);
+				return;
+			}
+			if ("structures".equals(System.getenv("SPEEDGEN_SCENES"))) {
+				world.getServer().runOnServer(server -> TreeCheck.compareStructures(server.getLevel(Level.END)));
+				List<int[]> places = world.getServer().computeOnServer(server -> TreeCheck.compareStructures(server.overworld()));
+				for (int i = 0; i < places.size(); i++) {
+					int[] place = places.get(i);
+					this.shoot(context, world, "structure" + i, place[0], place[1] + 30, place[2] - 70, 0, 25);
+				}
+				return;
+			}
+			if ("ravine".equals(System.getenv("SPEEDGEN_SCENES"))) {
+				int[] hole = world.getServer().computeOnServer(server -> TreeCheck.findDryHole(server.overworld()));
+				System.out.printf("[speedgen] dry hole at %d %d with %d cells%n", hole[0], hole[2], hole[3]);
+				for (boolean real : new boolean[]{false, true}) {
+					context.runOnClient(minecraft -> minecraft.options.renderDistance().set(real ? 12 : 2));
+					this.shoot(context, world, "ravine" + (real ? "_real" : ""), hole[0], 150, hole[2] - 70, 0, 50);
+				}
+				context.runOnClient(minecraft -> minecraft.options.renderDistance().set(2));
+				this.shoot(context, world, "ravine_far", hole[0], 260, hole[2] - 400, 0, 25);
+				this.shoot(context, world, "sea", 700, 250, 500, 160, 20);
+				return;
+			}
+			if ("land".equals(System.getenv("SPEEDGEN_SCENES"))) {
+				world.getServer().runOnServer(server -> TreeCheck.compareLand(server.overworld()));
+				return;
+			}
+			if ("village".equals(System.getenv("SPEEDGEN_SCENES"))) {
+				world.getServer().runOnServer(server -> TreeCheck.compareDetails(server.overworld()));
+				int[] village = world.getServer().computeOnServer(server -> TreeCheck.findVillage(server.overworld()));
+				for (boolean real : new boolean[]{false, true}) {
+					context.runOnClient(minecraft -> minecraft.options.renderDistance().set(real ? 12 : 2));
+					String suffix = real ? "_real" : "";
+					this.shoot(context, world, "village" + suffix, village[0], village[1] + 25, village[2] - 75, 0, 20);
+					this.shoot(context, world, "village_close" + suffix, village[0], village[1] + 12, village[2] - 45, 0, 15);
+				}
+				context.runOnClient(minecraft -> minecraft.options.renderDistance().set(2));
+				this.shoot(context, world, "village_well", village[0], village[1] + 8, village[2] - 38, 0, 15);
+				this.shoot(context, world, "village_far", village[0], village[1] + 60, village[2] - 350, 0, 10);
+				this.shoot(context, world, "village_farther", village[0], village[1] + 90, village[2] - 700, 0, 7);
+				return;
+			}
+			if ("chunks".equals(System.getenv("SPEEDGEN_SCENES"))) {
+				// Chunks replacing LODs one after another: no sky may show through.
+				context.runOnClient(minecraft -> minecraft.options.renderDistance().set(12));
+				this.shoot(context, world, "chunks_before", 700, 150, 500, 160, 25);
+				world.getServer().runCommand("execute as @a at @s run tp @s 780 150 250 160 25");
+				for (int i = 0; i < 10; i++) {
+					context.waitTicks(4);
+					context.takeScreenshot(TestScreenshotOptions.of("chunks" + i).withSize(1280, 720));
+				}
+				return;
+			}
+			if ("zoom".equals(System.getenv("SPEEDGEN_SCENES"))) {
+				this.zoom(context, world);
+				return;
+			}
+			if ("options".equals(System.getenv("SPEEDGEN_SCENES"))) {
+				this.options(context, world);
+				return;
+			}
+			if ("close".equals(System.getenv("SPEEDGEN_SCENES"))) {
+				// Real chunks only right around the player, then everywhere, to compare LODs up close.
+				int[] close = world.getServer().computeOnServer(server -> TreeCheck.findForest(server.overworld()));
+				for (boolean real : new boolean[]{false, true}) {
+					context.runOnClient(minecraft -> minecraft.options.renderDistance().set(real ? 12 : 2));
+					String suffix = real ? "_real" : "";
+					this.shoot(context, world, "close_water" + suffix, 0, 72, 0, 0, 25);
+					this.shoot(context, world, "close_forest" + suffix, close[0], close[1] + 12, close[2], 90, 20);
+				}
+				return;
+			}
+			if ("trees".equals(System.getenv("SPEEDGEN_SCENES"))) {
+				world.getServer().runOnServer(server -> TreeCheck.compareForests(server.overworld()));
+				return;
+			}
+			// The same views with LODs and with real chunks in their place, to compare by eye.
+			int[] forest = world.getServer().computeOnServer(server -> TreeCheck.findForest(server.overworld()));
+			this.shoot(context, world, "forest", forest[0], forest[1] + 30, forest[2], 0, 10);
+			this.shoot(context, world, "forest_down", forest[0], forest[1] + 90, forest[2], 0, 35);
+			context.runOnClient(minecraft -> minecraft.options.renderDistance().set(20));
+			this.shoot(context, world, "forest_real", forest[0], forest[1] + 30, forest[2], 0, 10);
+			this.shoot(context, world, "forest_down_real", forest[0], forest[1] + 90, forest[2], 0, 35);
+		}
+	}
+
+	private void start(final ClientGameTestContext context, final TestSingleplayerContext world) {
+		this.shoot(context, world, "before", 0, 150, 0, 0, 10);
+		// The first fill of a world goes outward, at full detail.
+		context.runOnClient(minecraft -> LodRenderer.INSTANCE.reset());
+		for (int i = 0; i < 6; i++) {
+			context.waitTicks(i < 3 ? 5 : 20);
+			System.out.printf("[speedgen] start %d: land finished to %.0f blocks%n", i, context.computeOnClient(minecraft -> LodRenderer.INSTANCE.viewEnd()));
+			context.takeScreenshot(TestScreenshotOptions.of("start" + i).withSize(1280, 720));
+		}
+		this.shoot(context, world, "start_done", 0, 150, 0, 0, 10);
+		// From then on land may only lose detail: first about three times as fast as an elytra with rockets, then a long jump.
+		int gaps = 0;
+		float closest = Float.MAX_VALUE;
+		for (int i = 1; i <= 80; i++) {
+			world.getServer().runCommand("execute as @a at @s run tp @s 0 150 %d 0 10".formatted(i * 20));
+			context.waitTicks(4);
+			gaps += context.computeOnClient(minecraft -> LodRenderer.INSTANCE.gap()) ? 1 : 0;
+			closest = Math.min(closest, context.computeOnClient(minecraft -> LodRenderer.INSTANCE.viewEnd()));
+			if (i == 80) {
+				context.takeScreenshot(TestScreenshotOptions.of("flying").withSize(1280, 720));
+			}
+		}
+		System.out.printf("[speedgen] flying: %d of 80 moments with missing land, view never below %.0f blocks%n", gaps, closest);
+		world.getServer().runCommand("execute as @a at @s run tp @s 200000 150 200000 0 10");
+		for (int i = 0; i < 4; i++) {
+			context.waitTicks(10);
+			context.takeScreenshot(TestScreenshotOptions.of("jump" + i).withSize(1280, 720));
+		}
+		// The same jump with the longest fade, caught halfway.
+		context.runOnClient(minecraft -> LodOption.FADE_TENTHS.set(LodOption.FADE_TENTHS.max));
+		world.getServer().runCommand("execute as @a at @s run tp @s 0 150 0 0 10");
+		context.waitTicks(50);
+		context.takeScreenshot(TestScreenshotOptions.of("fading").withSize(1280, 720));
+		context.runOnClient(minecraft -> LodOption.FADE_TENTHS.set(LodOption.FADE_TENTHS.initial));
+		if (gaps > 0 || closest < 100_000.0F) {
+			throw new AssertionError("Finished land went away while flying");
+		}
+	}
+
+	/** Frame rates at 1440p with everything a player would have on, against no LODs at all. */
+	private void speed(final ClientGameTestContext context, final TestSingleplayerContext world) {
+		context.runOnClient(minecraft -> {
+			minecraft.options.renderDistance().set(12);
+			minecraft.options.textureFiltering().set(TextureFilteringMethod.RGSS);
+			LodOption.DISTANCE.set(4);
+		});
+		int[] forest = world.getServer().computeOnServer(server -> TreeCheck.findForest(server.overworld()));
+		int[][] views = {{700, 150, 500, 160}, {forest[0], forest[1] + 40, forest[2], 0}};
+		for (int i = 0; i < views.length; i++) {
+			int[] view = views[i];
+			for (int height : new int[]{1440}) {
+				context.runOnClient(minecraft -> minecraft.getWindow().setWindowed(height * 16 / 9, height));
+				for (int on : new int[]{1, 0}) {
+					LodOption.ENABLED.set(on);
+					context.waitTicks(5);
+					if (on == 1) {
+						this.shoot(context, world, "speed" + i + "_" + height, view[0], view[1], view[2], view[3], 10);
+					}
+					context.waitTicks(30);
+					int frames = 0;
+					for (int second = 0; second < 3; second++) {
+						context.waitTicks(20);
+						frames += context.computeOnClient(minecraft -> minecraft.getFps());
+					}
+					System.out.printf("[speedgen] view %d, %d lines, LODs %s: %.1f fps, %s%n", i, height, on == 1 ? "on" : "off", frames / 3.0, on == 1 ? context.computeOnClient(minecraft -> LodRenderer.INSTANCE.stats()) : "");
+				}
+				LodOption.ENABLED.set(1);
+			}
+		}
+	}
+
+	/** Distant land has to sharpen through a spyglass, which narrows the view ten times. */
+	private void zoom(final ClientGameTestContext context, final TestSingleplayerContext world) {
+		context.runOnClient(minecraft -> {
+			minecraft.options.renderDistance().set(12);
+			minecraft.options.textureFiltering().set(TextureFilteringMethod.RGSS);
+			minecraft.getWindow().setWindowed(2560, 1440);
+		});
+		world.getServer().runCommand("setblock 700 149 500 minecraft:barrier");
+		this.shoot(context, world, "zoom_before", 700, 150, 500, 160, 3);
+		world.getServer().runCommand("gamemode creative @a");
+		world.getServer().runCommand("item replace entity @a weapon.mainhand with minecraft:spyglass");
+		context.waitTicks(10);
+		String before = context.computeOnClient(minecraft -> LodRenderer.INSTANCE.stats());
+		context.getInput().holdKey(options -> options.keyUse);
+		for (int i = 0; i < 5; i++) {
+			context.waitTicks(i == 0 ? 4 : 10);
+			System.out.printf("[speedgen] zoomed for %.1f s: %s%n", (4 + 10 * i) / 20.0, context.computeOnClient(minecraft -> LodRenderer.INSTANCE.stats()));
+			context.takeScreenshot(TestScreenshotOptions.of("zoom" + i).withSize(1280, 720));
+		}
+		long start = System.nanoTime();
+		context.waitFor(minecraft -> LodRenderer.INSTANCE.complete(), 1200);
+		context.waitTicks(20);
+		String after = context.computeOnClient(minecraft -> LodRenderer.INSTANCE.stats());
+		System.out.printf("[speedgen] sharp %.1f s later, %d fps, from %s to %s%n", (System.nanoTime() - start) / 1.0E9, context.computeOnClient(minecraft -> minecraft.getFps()), before, after);
+		context.takeScreenshot(TestScreenshotOptions.of("zoom_sharp").withSize(2560, 1440));
+		context.getInput().releaseKey(options -> options.keyUse);
+		context.waitTicks(40);
+		context.takeScreenshot(TestScreenshotOptions.of("zoom_after").withSize(1280, 720));
+		if (before.equals(after)) {
+			throw new AssertionError("Zooming did not load finer land");
+		}
+	}
+
+	private void options(final ClientGameTestContext context, final TestSingleplayerContext world) {
+		this.shoot(context, world, "all_on", 700, 150, 500, 160, 10);
+		for (LodOption option : new LodOption[]{LodOption.TREES, LodOption.LAND_PLANTS, LodOption.WATER_PLANTS, LodOption.STRUCTURES, LodOption.SMOOTH_LIGHTING, LodOption.HAZE, LodOption.DISTANCE}) {
+			context.runOnClient(minecraft -> option.set(option.min));
+			context.waitTicks(5);
+			this.shoot(context, world, option.name().toLowerCase(Locale.ROOT) + "_low", 700, 150, 500, 160, 10);
+			System.out.println("[speedgen] " + context.computeOnClient(minecraft -> LodRenderer.INSTANCE.stats()));
+			context.runOnClient(minecraft -> option.set(option.initial));
+		}
+		context.runOnClient(minecraft -> LodOption.ENABLED.set(0));
+		context.waitTicks(10);
+		if (context.computeOnClient(minecraft -> LodRenderer.INSTANCE.active())) {
+			throw new AssertionError("Distant terrain is still drawn after switching it off");
+		}
+		context.takeScreenshot(TestScreenshotOptions.of("enabled_low").withSize(1280, 720));
+		context.runOnClient(minecraft -> LodOption.ENABLED.set(1));
+		for (int threads : new int[]{1, LodOption.THREADS.max}) {
+			context.runOnClient(minecraft -> {
+				LodOption.THREADS.set(threads);
+				LodOption.DISTANCE.set(2);
+				LodRenderer.INSTANCE.reset();
+			});
+			context.waitTicks(2);
+			this.shoot(context, world, "threads" + threads, 700, 150, 500, 160, 10);
+		}
+		// Every setting has to survive a restart.
+		context.runOnClient(minecraft -> {
+			for (LodOption option : LodOption.values()) {
+				option.set(option.min);
+			}
+			LodOption.save();
+			for (LodOption option : LodOption.values()) {
+				option.set(option.max);
+			}
+			LodOption.load();
+			for (LodOption option : LodOption.values()) {
+				if (option.get() != option.min) {
+					throw new AssertionError(option + " was not saved");
+				}
+				option.set(option.initial);
+			}
+			LodOption.save();
+		});
+		context.setScreen(() -> VideoSettingsScreen.createScreen(null, (OptionPage)ConfigManager.CONFIG.getModOptions().stream().filter(mod -> mod.configId().equals("varmax_speedgen")).findFirst().orElseThrow().pages().getFirst()));
+		context.waitTicks(10);
+		context.takeScreenshot(TestScreenshotOptions.of("options").withSize(854, 480));
+		context.setScreen(() -> null);
+	}
+
+	private void wide(final ClientGameTestContext context, final TestSingleplayerContext world) {
+		this.shoot(context, world, "ground", 0, 110, 0, 0, 5);
+		this.shoot(context, world, "hill", 0, 220, 0, 45, 40);
+		this.shoot(context, world, "high", 0, 1500, 0, 90, 30);
+		this.shoot(context, world, "space", 0, 60000, 0, 0, 60);
+		world.getServer().runCommand("execute in minecraft:the_end run tp @a 0 120 0 0 10");
+		context.waitTicks(40);
+		this.shoot(context, world, "end", 1200, 140, 0, 0, 10);
+	}
+
+	private void shoot(
+		final ClientGameTestContext context, final TestSingleplayerContext world, final String name, final int x, final int y, final int z, final int yaw, final int pitch
+	) {
+		world.getServer().runCommand("execute as @a at @s run tp @s %d %d %d %d %d".formatted(x, y, z, yaw, pitch));
+		context.waitTicks(10);
+		long start = System.nanoTime();
+		context.waitFor(minecraft -> LodRenderer.INSTANCE.complete(), 1200);
+		double lodSeconds = (System.nanoTime() - start) / 1e9;
+		world.getConnection().waitForChunksRender(false);
+		context.waitTicks(25);
+		int fps = context.computeOnClient(minecraft -> minecraft.getFps());
+		System.out.printf("[speedgen] %s: LODs complete after %.1f s, %d fps%n", name, lodSeconds, fps);
+		context.takeScreenshot(TestScreenshotOptions.of(name).withSize(1280, 720));
+	}
+}

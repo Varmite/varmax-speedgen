@@ -1,0 +1,35 @@
+plugins {
+	id 'net.fabricmc.fabric-loom' version '1.20.2'
+}
+
+fabricApi {
+	configureTests {
+		createSourceSet = true
+		modId = 'varmax_speedgen_test'
+		enableGameTests = false
+		eula = true
+	}
+}
+
+repositories {
+	exclusiveContent {
+		forRepository { maven { url = 'https://api.modrinth.com/maven' } }
+		filter { includeGroup 'maven.modrinth' }
+	}
+}
+
+dependencies {
+	minecraft "com.mojang:minecraft:${minecraft_version}"
+	implementation "net.fabricmc:fabric-loader:${loader_version}"
+	implementation "maven.modrinth:sodium:mc26.4-${sodium_version}-fabric"
+	// Only the in-game test uses Fabric API; the mod itself needs nothing but the loader.
+	gametestImplementation "net.fabricmc.fabric-api:fabric-api:${fabric_api_version}"
+}
+
+sourceSets.test.java.srcDir rootProject.file('common/src/test/java')
+
+tasks.register('lodCheck', JavaExec) {
+	description = 'Compares LOD heights with vanilla columns and prints timings.'
+	classpath = sourceSets.test.runtimeClasspath
+	mainClass = 'varmax.speedgen.LodSamplerCheck'
+}
