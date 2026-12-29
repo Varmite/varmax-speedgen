@@ -1,4 +1,4 @@
-##This is Varmax SpeedGen.
+## This is Varmax SpeedGen.
 
 *Warning: This is currently a beta, and WILL have bugs. Don't expect a flawless experience*
 
