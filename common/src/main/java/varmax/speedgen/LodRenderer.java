@@ -29,6 +29,7 @@ import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.PriorityBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.BindGroupLayouts;
@@ -62,6 +63,10 @@ import org.slf4j.Logger;
 public final class LodRenderer {
 	public static final LodRenderer INSTANCE = new LodRenderer();
 	public static final float FAR_PLANE = 1.0E8F;
+	/** The shader pack in use, or null. Only Iris, which is optional, sets this. */
+	public static volatile Supplier<@Nullable ShaderPack> shaders = () -> null;
+	/** shortcut: with the depth shader packs get, positions further away are off by several percent, raise when packs read it more exactly. */
+	private static final double SHADER_LIMIT = 32_768.0;
 	private static final Logger LOGGER = LogUtils.getLogger();
 	/** Level 0 has 1-block cells; the four tiles of the top level span the full 60 million block world. */
 	private static final int TOP_LEVEL = 19;
@@ -75,7 +80,8 @@ public final class LodRenderer {
 	private static final double NEAR_CHUNKS = 24.0;
 	/** Blocks per second; what moves the camera faster is a teleport or a change of view. */
 	private static final double MAX_SPEED = 150.0;
-	private static final int UPLOADS_PER_FRAME = 4;
+	/** At 60 frames per second this is four per frame, which is also the least. */
+	private static final int UPLOADS_PER_SECOND = 240;
 	private static final int UNUSED_FRAMES = 600;
 	private static final int UNTOUCHED = 0;
 	private static final int PARTLY = 1;
@@ -101,6 +107,10 @@ public final class LodRenderer {
 
 	private static final RenderPipeline PIPELINE = pipeline("lod").withColorTargetState(ColorTargetState.DEFAULT).build();
 	private static final RenderPipeline SOLID_PIPELINE = pipeline("lod_solid").withShaderDefine("SOLID").withColorTargetState(ColorTargetState.DEFAULT).build();
+	/** With shader packs only. */
+	private static final RenderPipeline DEPTH_PIPELINE = pipeline("lod_depth").withColorTargetState(ColorTargetState.DEFAULT).build();
+	/** For land without textures, which is most of it: far less to hand from vertices to pixels. */
+	private static final RenderPipeline FLAT_PIPELINE = pipeline("lod_flat").withShaderDefine("SOLID").withShaderDefine("FLAT").withColorTargetState(ColorTargetState.DEFAULT).build();
 	private static final RenderPipeline PLANT_PIPELINE = pipeline("lod_plants").withShaderDefine("PLANTS").withCull(false).withColorTargetState(ColorTargetState.DEFAULT).build();
 	private static final RenderPipeline SOLID_PLANT_PIPELINE = pipeline("lod_solid_plants").withShaderDefine("SOLID").withShaderDefine("PLANTS").withCull(false).withColorTargetState(ColorTargetState.DEFAULT).build();
 	private static final RenderPipeline TRANSLUCENT_PIPELINE = pipeline("lod_translucent")
@@ -143,6 +153,7 @@ public final class LodRenderer {
 	/** The settings that decide what is inside a tile, as of the last rebuild. */
 	private int builtContents;
 	private @Nullable MappableRingBuffer mask;
+	private final byte[] maskBytes = new byte[MASK_CHUNKS * MASK_CHUNKS];
 	private @Nullable GpuBuffer materials;
 	private int materialCount;
 	/** Chunks with real terrain on screen, and those of them that should replace their LODs. */
@@ -180,6 +191,10 @@ public final class LodRenderer {
 	private boolean gap;
 	/** Chunks real terrain keeps covering for a while, less two at the rim so their LODs are ready when they stop. */
 	private long[] hidden = new long[MASK_CHUNKS * MASK_CHUNKS / 64];
+
+	/** What LODs need to know about a shader pack: whether it can draw land and water, the numbers it has for two fluids, and how it wants brightness. */
+	public record ShaderPack(boolean land, boolean water, int waterId, int lavaId, boolean directional, boolean separateAo) {
+	}
 
 	private static final class World {
 		final LodSampler sampler;
@@ -268,6 +283,8 @@ public final class LodRenderer {
 		int masked;
 		/** Parts beside real chunks, whose caves may look into them. */
 		int inside;
+		/** What the shader gets to know about this tile, once it is drawn this frame. */
+		@Nullable GpuBufferSlice uniforms;
 
 		/** Quarters that are still fading in. */
 		int fadingIn() {
@@ -278,14 +295,9 @@ public final class LodRenderer {
 			return result;
 		}
 
-		/** Whether every quarter is either fully visible or not at all. */
-		boolean settled() {
-			for (int i = 0; i < 4; i++) {
-				if (this.fade[i] != 0.0F && (this.fade[i] != 1.0F || (this.quarters >> i & 1) == 0)) {
-					return false;
-				}
-			}
-			return true;
+		/** Whether a quarter is fully visible. */
+		boolean settled(final int quarter) {
+			return this.fade[quarter] == 1.0F && (this.quarters >> quarter & 1) != 0;
 		}
 
 		Tile(final Key key) {
@@ -316,6 +328,11 @@ public final class LodRenderer {
 	/** How far land is finished; everything beyond is still in the fog. */
 	public float viewEnd() {
 		return this.viewEnd;
+	}
+
+	/** Where the camera stops seeing. Shader packs divide by what this leaves of their depth, which has to stay above zero or the sky turns black. */
+	public static float farPlane(final float vanilla) {
+		return shaders.get() == null ? FAR_PLANE : Math.max(vanilla, 2.0F * (float)limit());
 	}
 
 	/** What is loaded and drawn, for tests. */
@@ -385,7 +402,8 @@ public final class LodRenderer {
 	/** Chooses this frame's tiles and uploads finished ones. Must run before the render pass opens. */
 	public void prepare(final CameraRenderState camera) {
 		Minecraft minecraft = Minecraft.getInstance();
-		ClientLevel level = LodOption.ENABLED.on() ? minecraft.level : null;
+		ShaderPack pack = shaders.get();
+		ClientLevel level = LodOption.ENABLED.on() && (pack == null || pack.land) ? minecraft.level : null;
 		int contents = Objects.hash(contents(), LodOption.SMOOTH_LIGHTING.get());
 		this.resizePool(LodOption.THREADS.get());
 		if (level != this.checkedLevel || contents != this.builtContents) {
@@ -406,7 +424,7 @@ public final class LodRenderer {
 		this.lastFrame = now;
 		this.frame++;
 		this.findChunks(level, camera, minecraft.options.getEffectiveRenderDistance(), this.move(camera.pos, passed, minecraft.options.getEffectiveRenderDistance()));
-		this.upload(this.world);
+		this.upload(this.world, Math.max(4, Math.round(seconds * UPLOADS_PER_SECOND)));
 		this.uploadMaterials(this.world.materials);
 		this.selectAll(this.world, camera);
 		if (this.opening && !this.gap && !this.visible.isEmpty()) {
@@ -456,7 +474,8 @@ public final class LodRenderer {
 			int size = key.size() / LodMesher.PARTS;
 			tile.parts = 0;
 			tile.inside = 0;
-			tile.masked = tile.settled() ? 0 : -1;
+			tile.masked = 0;
+			tile.uniforms = null;
 			for (int part = 0; part < allParts; part++) {
 				int cellX = part % LodMesher.PARTS;
 				int cellZ = part / LodMesher.PARTS;
@@ -480,11 +499,12 @@ public final class LodRenderer {
 					tile.masked |= replaced == PARTLY ? 1 << part : 0;
 				}
 				tile.parts |= 1 << part;
+				tile.masked |= tile.settled(quarter(part)) ? 0 : 1 << part;
 				if (LodHorizon.nearest(x, z, size) > 0.0F) {
 					this.horizon.addTarget(i * allParts + part, x, z, size, mesh.high()[part] - eye);
 				}
 			}
-			if (!solid || !tile.settled()) {
+			if (!solid) {
 				continue;
 			}
 			int square = key.size() / LodMesher.SQUARES;
@@ -493,7 +513,7 @@ public final class LodRenderer {
 				float x = originX + j % LodMesher.SQUARES * square;
 				float z = originZ + j / LodMesher.SQUARES * square;
 				// Real chunks may have been dug up, so the LODs they replace hide nothing.
-				if ((tile.parts >> part & 1) != 0 && mesh.solid()[j] != LodSampler.NO_GROUND && LodHorizon.nearest(x, z, square) >= reach) {
+				if ((tile.parts >> part & 1) != 0 && tile.settled(quarter(part)) && mesh.solid()[j] != LodSampler.NO_GROUND && LodHorizon.nearest(x, z, square) >= reach) {
 					this.horizon.addGround(x, z, square, mesh.solid()[j] - eye);
 				}
 			}
@@ -630,7 +650,7 @@ public final class LodRenderer {
 
 	/** Sodium draws chunks with {@link varmax.speedgen.mixin.SodiumPipelinesMixin another shader} while this is true, as looking at every pixel costs time. */
 	public boolean isDissolving() {
-		return this.dissolving && this.mask != null && this.active();
+		return this.dissolving && this.mask != null && this.active() && shaders.get() == null;
 	}
 
 	public GpuBuffer mask() {
@@ -695,13 +715,14 @@ public final class LodRenderer {
 				boolean known = (last[bit >> 6] & flag) != 0L && !jumped;
 				double awayX = camera.pos.x - x * 16 - 8;
 				double awayZ = camera.pos.z - z * 16 - 8;
-				double awayY = Math.max(0.0, camera.pos.y - level.getHeight(Heightmap.Types.WORLD_SURFACE, x * 16 + 8, z * 16 + 8));
 				// Sodium draws sections until they are a block past the render distance.
 				double distance = Math.hypot(Math.max(Math.abs(awayX) - 9.0, 0.0), Math.max(Math.abs(awayZ) - 9.0, 0.0));
+				if (distance >= reach) {
+					continue;
+				}
 				// New ones are looked for in every frame, or they would be seen whole before they dissolve in.
 				double above = Math.max(0.0, camera.pos.y - level.getChunk(x, z).getHighestSectionPosition() - 17.0);
-				if (distance >= reach
-					|| above >= reach
+				if (above >= reach
 					|| (all || !known) && (underground && !all || !isDrawn(level, x, z))) {
 					continue;
 				}
@@ -720,6 +741,7 @@ public final class LodRenderer {
 				} else {
 					this.leaving[bit] = (float)left;
 				}
+				double awayY = Math.max(0.0, camera.pos.y - level.getHeight(Heightmap.Types.WORLD_SURFACE, x * 16 + 8, z * 16 + 8));
 				// Sea floors and pits lie deeper than the surface, and need LODs earlier.
 				if (this.takeover[bit] == 1.0F && distance < reach - 32.0 - lead && awayY < reach - 64.0 - leadY) {
 					this.hidden[bit >> 6] |= flag;
@@ -742,7 +764,7 @@ public final class LodRenderer {
 	private static double limit() {
 		int distance = LodOption.DISTANCE.get();
 		int chunks = Math.max(LodOption.chunks(distance), Minecraft.getInstance().options.getEffectiveRenderDistance());
-		return distance == LodOption.DISTANCE.max ? FAR_PLANE : chunks * 16.0;
+		return Math.min(distance == LodOption.DISTANCE.max ? FAR_PLANE : chunks * 16.0, shaders.get() == null ? FAR_PLANE : SHADER_LIMIT);
 	}
 
 	private static LodTrees.Contents contents() {
@@ -762,8 +784,8 @@ public final class LodRenderer {
 			: null;
 	}
 
-	private void upload(final World world) {
-		for (int i = 0; i < UPLOADS_PER_FRAME; i++) {
+	private void upload(final World world, final int most) {
+		for (int i = 0; i < most; i++) {
 			Tile tile = world.finished.poll();
 			if (tile == null) {
 				return;
@@ -772,7 +794,7 @@ public final class LodRenderer {
 			if (mesh != null && mesh.count() > 0) {
 				tile.buffer = RenderSystem.getDevice().createBuffer(() -> "SpeedGen LOD tile", GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER, mesh.quads());
 				MemoryUtil.memFree(mesh.quads());
-				tile.mesh = new LodMesher.Mesh(null, mesh.starts(), mesh.low(), mesh.high(), mesh.solid(), mesh.peaks());
+				tile.mesh = new LodMesher.Mesh(null, mesh.starts(), mesh.low(), mesh.high(), mesh.solid(), mesh.peaks(), mesh.flat());
 				RenderSystem.getSequentialBuffer(PrimitiveTopology.QUADS).requestIndexCount(mesh.count() * 6);
 			}
 			tile.ready = true;
@@ -1122,10 +1144,12 @@ public final class LodRenderer {
 			this.mask.rotate();
 		}
 		try (GpuBufferSlice.MappedView view = this.mask.currentBuffer().map(false, true)) {
-			for (float chunk : this.takeover) {
+			for (int i = 0; i < this.takeover.length; i++) {
+				float chunk = this.takeover[i];
 				// Only finished ones get the ends of the range.
-				view.data().put((byte)(chunk == 0.0F || chunk == 1.0F ? chunk * 255.0F : Math.clamp(chunk * 255.0F, 1.0F, 254.0F)));
+				this.maskBytes[i] = (byte)(chunk == 0.0F || chunk == 1.0F ? chunk * 255.0F : Math.clamp(chunk * 255.0F, 1.0F, 254.0F));
 			}
+			view.data().put(this.maskBytes);
 			int size = MASK_CHUNKS * 16 - 1;
 			view.data().putInt(Mth.floor(camera.pos.x) & size).putInt(0).putInt(Mth.floor(camera.pos.z) & size).putInt(0);
 		}
@@ -1152,6 +1176,18 @@ public final class LodRenderer {
 	}
 
 	public void draw(final RenderPass renderPass) {
+		this.draw(renderPass, shaders.get(), false);
+	}
+
+	/** Without a shader pack, water has already been drawn with the land. */
+	public void drawWaterWithShaders(final RenderPass renderPass) {
+		ShaderPack pack = shaders.get();
+		if (pack != null && pack.water) {
+			this.draw(renderPass, pack, true);
+		}
+	}
+
+	private void draw(final RenderPass renderPass, final @Nullable ShaderPack pack, final boolean water) {
 		if (this.drawn.isEmpty()) {
 			return;
 		}
@@ -1163,7 +1199,7 @@ public final class LodRenderer {
 		float haze = !LodOption.HAZE.on() ? 1.0E12F : 20_000.0F + 100.0F * (float)Math.max(0.0, camera.pos.y);
 
 		renderPass.pushDebugGroup(() -> "SpeedGen LODs");
-		renderPass.setPipeline(RenderSystem.getCompiledPipeline(PIPELINE, renderPass.activeSubpass()));
+		renderPass.setPipeline(RenderSystem.getCompiledPipeline(water ? TRANSLUCENT_PIPELINE : PIPELINE, renderPass.activeSubpass()));
 		RenderSystem.bindDefaultUniforms(renderPass);
 		renderPass.setUniform("Sampler2", minecraft.gameRenderer.lightmap(), RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR));
 		renderPass.setUniform("LodMask", this.mask.currentBuffer());
@@ -1172,12 +1208,34 @@ public final class LodRenderer {
 		renderPass.setUniform("Sampler0", atlas, RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR, true));
 		renderPass.setVertexBuffer(0, null);
 		renderPass.setIndexBuffer(indices.getBuffer(), indices.type());
-		Pass pass = new Pass(renderPass, camera, modelView, haze, renderDistance, chunkReach(minecraft), new Vector2f(1.0F / atlas.getWidth(0), 1.0F / atlas.getHeight(0)));
+		Pass pass = new Pass(renderPass, camera, modelView, haze, renderDistance, chunkReach(minecraft), new Vector2f(1.0F / atlas.getWidth(0), 1.0F / atlas.getHeight(0)), pack);
+		if (pack != null) {
+			// The pack applies these to everything; what LODs keep there has a name of its own, see LodShaderPatch.
+			renderPass.setUniform("DynamicTransforms", RenderSystem.getDynamicUniforms().writeTransform(modelView, new Vector4f(1.0F), new Vector3f(), new Matrix4f()));
+			if (water) {
+				this.draw(pass, LodMesher.BLENDED, LodMesher.BLENDED + 1, false);
+				this.draw(pass, LodMesher.BLENDED, LodMesher.BLENDED + 1, true);
+			} else {
+				for (RenderPipeline pipeline : new RenderPipeline[]{DEPTH_PIPELINE, PIPELINE}) {
+					renderPass.setPipeline(RenderSystem.getCompiledPipeline(pipeline, renderPass.activeSubpass()));
+					this.draw(pass, 0, LodMesher.MODEL, false);
+					this.draw(pass, LodMesher.INSIDE, LodMesher.INSIDE + 1, false);
+					this.draw(pass, 0, LodMesher.MODEL, true);
+				}
+				renderPass.setPipeline(RenderSystem.getCompiledPipeline(PLANT_PIPELINE, renderPass.activeSubpass()));
+				this.draw(pass, LodMesher.MODEL, LodMesher.BLENDED, false);
+				this.draw(pass, LodMesher.MODEL, LodMesher.BLENDED, true);
+			}
+			renderPass.popDebugGroup();
+			return;
+		}
 		// Tiles next to real chunks come first, and hide much of what is behind them.
 		this.draw(pass, 0, LodMesher.MODEL, false);
 		this.draw(pass, LodMesher.INSIDE, LodMesher.INSIDE + 1, false);
 		renderPass.setPipeline(RenderSystem.getCompiledPipeline(SOLID_PIPELINE, renderPass.activeSubpass()));
-		this.draw(pass, 0, LodMesher.MODEL, true);
+		this.draw(pass, 0, LodMesher.MODEL, true, false);
+		renderPass.setPipeline(RenderSystem.getCompiledPipeline(FLAT_PIPELINE, renderPass.activeSubpass()));
+		this.draw(pass, 0, LodMesher.MODEL, true, true);
 		renderPass.setPipeline(RenderSystem.getCompiledPipeline(PLANT_PIPELINE, renderPass.activeSubpass()));
 		this.draw(pass, LodMesher.MODEL, LodMesher.BLENDED, false);
 		renderPass.setPipeline(RenderSystem.getCompiledPipeline(SOLID_PLANT_PIPELINE, renderPass.activeSubpass()));
@@ -1189,11 +1247,19 @@ public final class LodRenderer {
 		renderPass.popDebugGroup();
 	}
 
-	private record Pass(RenderPass renderPass, CameraRenderState camera, Matrix4f modelView, float haze, float renderDistance, float reach, Vector2f texel) {
+	private record Pass(RenderPass renderPass, CameraRenderState camera, Matrix4f modelView, float haze, float renderDistance, float reach, Vector2f texel, @Nullable ShaderPack pack) {
 	}
 
 	private void draw(final Pass pass, final int firstGroup, final int endGroup, final boolean solid) {
+		this.draw(pass, firstGroup, endGroup, solid, null);
+	}
+
+	/** With {@code flat}, only tiles whose ground has textures or only those where it does not. */
+	private void draw(final Pass pass, final int firstGroup, final int endGroup, final boolean solid, final @Nullable Boolean flat) {
 		for (Tile tile : this.drawn) {
+			if (flat != null && flat != tile.mesh.flat()) {
+				continue;
+			}
 			int parts = firstGroup == LodMesher.INSIDE ? tile.inside : tile.parts & (solid ? ~tile.masked : tile.masked);
 			if (parts == 0) {
 				continue;
@@ -1222,8 +1288,11 @@ public final class LodRenderer {
 				if (first < end) {
 					if (!bound) {
 						bound = true;
-						Vector4f settings = new Vector4f(key.step(), pass.haze, pass.renderDistance, besideChunks ? 0.0005F : 0.0F);
-						pass.renderPass.setUniform("DynamicTransforms", RenderSystem.getDynamicUniforms().writeTransform(pass.modelView, settings, offset, fades(tile, pass.texel)));
+						if (tile.uniforms == null) {
+							Vector4f settings = new Vector4f(key.step(), pass.haze, pass.renderDistance, besideChunks ? 0.0005F : 0.0F);
+							tile.uniforms = RenderSystem.getDynamicUniforms().writeTransform(pass.modelView, settings, offset, fades(tile, pass.texel, pass.pack));
+						}
+						pass.renderPass.setUniform(pass.pack == null ? "DynamicTransforms" : "LodTile", tile.uniforms);
 						pass.renderPass.setUniform("LodQuads", tile.buffer);
 					}
 					pass.renderPass.drawIndexed((end - first) * 6, 1, first * 6, 0, 0);
@@ -1236,13 +1305,14 @@ public final class LodRenderer {
 		}
 	}
 
-	/** The texture matrix is free, so its first column tells the shader how visible each quarter is, negative while fading out, and its second how big a texel is. */
-	private static Matrix4f fades(final Tile tile, final Vector2f texel) {
+	/** The texture matrix is free, so its first column tells the shader how visible each quarter is, negative while fading out, its second how big a texel is, and its third what a shader pack wants to know. */
+	private static Matrix4f fades(final Tile tile, final Vector2f texel, final @Nullable ShaderPack pack) {
 		float[] signed = new float[4];
 		for (int i = 0; i < 4; i++) {
 			signed[i] = (tile.quarters >> i & 1) != 0 ? tile.fade[i] : -tile.fade[i];
 		}
-		return new Matrix4f().m00(signed[0]).m01(signed[1]).m02(signed[2]).m03(signed[3]).m10(texel.x).m11(texel.y);
+		Matrix4f result = new Matrix4f().m00(signed[0]).m01(signed[1]).m02(signed[2]).m03(signed[3]).m10(texel.x).m11(texel.y);
+		return pack == null ? result : result.m20(pack.waterId).m21(pack.lavaId).m22(pack.directional ? 1.0F : 0.0F).m23(pack.separateAo ? 1.0F : 0.0F);
 	}
 
 	/** Whether any face of a group can point at the camera, which sits at the origin of these coordinates. */
@@ -1284,11 +1354,12 @@ public final class LodRenderer {
 			Key key = this.tile.key;
 			try {
 				this.build(key, false);
-			} catch (RuntimeException e) {
+			} catch (Throwable e) {
+				// Also errors of other mods' blocks: without an answer the tile would count as being built forever.
 				LOGGER.error("Could not build LOD tile {}, trying without caves, plants and buildings", key, e);
 				try {
 					this.build(key, true);
-				} catch (RuntimeException again) {
+				} catch (Throwable again) {
 					LOGGER.error("Could not build LOD tile {} at all", key, again);
 				}
 			}

@@ -14,13 +14,21 @@ layout(std140) uniform LodMask {
 
 uniform sampler2D Sampler0;
 
-layout(location = 0) in vec4 posAndLight;
-layout(location = 1) in vec3 uvAndHaze;
+#ifndef SOLID
+layout(location = 0) in vec3 position;
+#endif
+#ifdef FLAT
+layout(location = 1) in vec2 shadeAndHaze;
+layout(location = 2) flat in vec3 flatColor;
+#else
+layout(location = 1) in vec4 uvHazeShade;
 layout(location = 2) flat in uvec4 material;
 layout(location = 3) flat in vec4 lightAndFade;
+#endif
 
 layout(location = 0) out vec4 fragColor;
 
+#ifndef FLAT
 // Repeats one sprite of the block atlas once per block, clamped so neighbouring sprites do not bleed in. Position and result are in texels of the sprite.
 vec4 sampleSprite(uint origin, vec2 size, vec2 texel, float lod) {
     vec2 inset = min(vec2(0.5 * exp2(lod)), 0.5 * size);
@@ -35,7 +43,7 @@ vec4 surfaceColor() {
     }
     vec2 size = vec2(material.y & 0xFFFFu, material.y >> 16u);
     // The mip level comes from the unwrapped position, or every block edge would show.
-    vec2 blockUv = uvAndHaze.xy;
+    vec2 blockUv = uvHazeShade.xy;
     vec2 du = dFdx(blockUv) * size;
     vec2 dv = dFdy(blockUv) * size;
     float across = dot(du, du);
@@ -75,6 +83,7 @@ vec4 surfaceColor() {
     }
     return vec4(color, 1.0);
 }
+#endif
 
 void main() {
     // Finished tiles away from real chunks never discard, which lets the GPU skip hidden pixels early.
@@ -87,7 +96,7 @@ void main() {
     }
     if (ColorModulator.w > 0.0) {
         uint direction = (material.w >> 5u) & 7u;
-        vec3 cellPos = posAndLight.xyz + 0.05 * vec3(direction == 3u ? 1.0 : direction == 4u ? -1.0 : 0.0, direction == 0u ? -1.0 : direction == 5u ? 1.0 : 0.0, direction == 1u ? 1.0 : direction == 2u ? -1.0 : 0.0);
+        vec3 cellPos = position + 0.05 * vec3(direction == 3u ? 1.0 : direction == 4u ? -1.0 : 0.0, direction == 0u ? -1.0 : direction == 5u ? 1.0 : 0.0, direction == 1u ? 1.0 : direction == 2u ? -1.0 : 0.0);
         ivec3 section = (ivec3(floor(cellPos - CameraOffset)) + CameraBlockPos) >> 4;
         // Same test as Sodium's OcclusionCuller: loaded sections past the render distance, also straight down, are not drawn.
         vec3 low = vec3(section * 16 - CameraBlockPos) + CameraOffset - 1.0;
@@ -102,6 +111,10 @@ void main() {
         }
     }
 #endif
+#ifdef FLAT
+    fragColor = vec4(mix(flatColor * shadeAndHaze.x, FogColor.rgb, shadeAndHaze.y), 1.0);
+#else
     vec4 color = surfaceColor();
-    fragColor = vec4(mix(color.rgb * lightAndFade.rgb * posAndLight.w, FogColor.rgb, uvAndHaze.z), color.a);
+    fragColor = vec4(mix(color.rgb * lightAndFade.rgb * uvHazeShade.w, FogColor.rgb, uvHazeShade.z), color.a);
+#endif
 }

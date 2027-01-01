@@ -116,8 +116,8 @@ final class LodMesher {
 		private int count;
 	}
 
-	/** {@code quads} is native memory that whoever takes the mesh has to free. Slot s is the quads from {@code starts[s]} to {@code starts[s + 1]}, see {@link #slot}. Parts reach from {@code low} to {@code high}, and squares are solid up to {@code solid} and have nothing above {@code peaks}. */
-	record Mesh(@Nullable ByteBuffer quads, int[] starts, int[] low, int[] high, int[] solid, int[] peaks) {
+	/** {@code quads} is native memory that whoever takes the mesh has to free. Slot s is the quads from {@code starts[s]} to {@code starts[s + 1]}, see {@link #slot}. Parts reach from {@code low} to {@code high}, and squares are solid up to {@code solid} and have nothing above {@code peaks}. Ground is {@code flat} if none of it has a texture. */
+	record Mesh(@Nullable ByteBuffer quads, int[] starts, int[] low, int[] high, int[] solid, int[] peaks, boolean flat) {
 		int minY() {
 			return Arrays.stream(this.low).min().getAsInt();
 		}
@@ -184,8 +184,10 @@ final class LodMesher {
 		mesher.inside.forEach(mesher::insideQuad);
 		int[] starts = new int[SLOTS + 1];
 		Scratch scratch = mesher.scratch;
+		boolean flat = true;
 		for (int i = 0; i < scratch.count; i++) {
 			starts[scratch.slots[i] + 1]++;
+			flat &= scratch.slots[i] >= slot(0, MODEL) || (scratch.quads[i * 4 + 3] & 0xFFFF) == 0;
 		}
 		for (int slot = 0; slot < SLOTS; slot++) {
 			starts[slot + 1] += starts[slot];
@@ -210,7 +212,7 @@ final class LodMesher {
 				all.putInt(at + j * Integer.BYTES, scratch.quads[i * 4 + j]);
 			}
 		}
-		return new Mesh(all, starts, mesher.low, mesher.high, solid, peaks);
+		return new Mesh(all, starts, mesher.low, mesher.high, solid, peaks, flat);
 	}
 
 	private static int index(final int x, final int z) {

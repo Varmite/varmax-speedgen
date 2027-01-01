@@ -97,13 +97,14 @@ final class LodMaterials {
 		for (BlockStateModelPart part : parts) {
 			for (int side = -1; side < 6; side++) {
 				for (BakedQuad quad : part.getQuads(side < 0 ? null : Direction.values()[side])) {
-					// Flat leaves come with a copy facing the other way; plants are drawn from both sides instead.
-					if (!seen.add(Set.of(quad.position(0), quad.position(1), quad.position(2), quad.position(3)))) {
+					// Triangles of modded models have a corner twice. Flat leaves come with a copy facing the other way; plants are drawn from both sides instead.
+					if (!seen.add(new HashSet<>(List.of(quad.position(0), quad.position(1), quad.position(2), quad.position(3))))) {
 						continue;
 					}
 					BakedQuad.MaterialInfo info = quad.materialInfo();
+					// The third number only tells shader packs how to light it.
 					int[][] entries = new int[5][];
-					entries[0] = new int[]{origin(info.sprite()), info.sprite().contents().width() | info.sprite().contents().height() << 16, 0, 1 | MODEL | (info.isTinted() ? BASE_TINTED : 0)};
+					entries[0] = new int[]{origin(info.sprite()), info.sprite().contents().width() | info.sprite().contents().height() << 16, plant ? 1 : 0, 1 | MODEL | (info.isTinted() ? BASE_TINTED : 0)};
 					for (int i = 0; i < 4; i++) {
 						Vector3fc position = quad.position(i);
 						entries[i + 1] = new int[]{

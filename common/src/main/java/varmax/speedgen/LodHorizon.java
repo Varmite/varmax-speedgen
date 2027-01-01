@@ -126,6 +126,7 @@ final class LodHorizon {
 	}
 
 	private static int ring(final float distance) {
-		return Math.clamp((int)(Math.log(Math.max(1.0F, distance)) / Math.log(2.0) * RINGS_PER_DOUBLING), 0, RINGS - 1);
+		// The exponent and the first bits after it, which is a logarithm that is straight within each doubling.
+		return Math.min((Float.floatToRawIntBits(Math.max(1.0F, distance)) >> 20) - (127 << 3), RINGS - 1);
 	}
 }

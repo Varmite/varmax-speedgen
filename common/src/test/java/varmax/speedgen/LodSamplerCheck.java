@@ -17,11 +17,13 @@ import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
 import net.minecraft.world.level.levelgen.NoiseColumn;
 import net.minecraft.world.level.levelgen.RandomState;
 import net.minecraft.world.level.levelgen.presets.WorldPresets;
+import varmax.speedgen.iris.LodShaderPatchCheck;
 
 /** Compares LOD heights against vanilla's own columns and times tile generation. Fails if they drift apart. */
 public final class LodSamplerCheck {
 	public static void main(final String[] args) {
 		LodHorizonCheck.main(args);
+		LodShaderPatchCheck.main(args);
 		SharedConstants.tryDetectVersion();
 		Bootstrap.bootStrap();
 		HolderLookup.Provider registries = VanillaRegistries.createWorldLookup();

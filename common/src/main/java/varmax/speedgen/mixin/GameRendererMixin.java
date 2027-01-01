@@ -15,6 +15,7 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import varmax.speedgen.LodOption;
+import varmax.speedgen.LodRenderer;
 
 @Mixin(GameRenderer.class)
 abstract class GameRendererMixin {
@@ -40,7 +41,8 @@ abstract class GameRendererMixin {
 		)
 	)
 	private void speedgen$smoothEdges(final CallbackInfo ci) {
-		PostChain chain = LodOption.ANTI_ALIASING.on() ? this.minecraft.getShaderManager().getPostChain(ANTI_ALIASING, LevelTargetBundle.MAIN_TARGETS) : null;
+		// Shader packs bring their own.
+		PostChain chain = LodOption.ANTI_ALIASING.on() && LodRenderer.shaders.get() == null ? this.minecraft.getShaderManager().getPostChain(ANTI_ALIASING, LevelTargetBundle.MAIN_TARGETS) : null;
 		if (chain != null) {
 			chain.process(this.mainRenderTarget, this.resourcePool);
 		}

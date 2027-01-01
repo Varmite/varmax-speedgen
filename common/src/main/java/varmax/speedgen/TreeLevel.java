@@ -31,6 +31,7 @@ import net.minecraft.world.level.biome.BiomeResolver;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.PathBlock;
+import net.minecraft.world.level.block.EntityBlock;
 import net.minecraft.world.level.block.FarmlandBlock;
 import net.minecraft.world.level.block.LiquidBlock;
 import net.minecraft.world.level.block.entity.BlockEntity;
@@ -93,6 +94,9 @@ final class TreeLevel implements WorldGenLevel {
 	private final int[] placed;
 	private final int[] placedNoLeaves;
 	private @Nullable ChunkAccess scratch;
+	/** The last block placed that has more data, such as a chest or bee nest. */
+	private @Nullable BlockPos entityPos;
+	private @Nullable BlockState entityState;
 
 	TreeLevel(
 		final int[] ground, final int[] water, final BlockState[] surface, final int size, final int minX, final int minZ, final int step, final int seaLevel, final BlockState fluid,
@@ -146,6 +150,14 @@ final class TreeLevel implements WorldGenLevel {
 
 	@Override
 	public boolean setBlock(final BlockPos pos, final BlockState state, final @Block.UpdateFlags int updateFlags, final int updateLimit) {
+		if (state.is(Blocks.BARRIER)) {
+			// Templates put one where a chest or the like comes next.
+			return true;
+		}
+		if (state.hasBlockEntity()) {
+			this.entityPos = pos.immutable();
+			this.entityState = state;
+		}
 		int cell = this.cell(pos.getX(), pos.getZ());
 		if (this.ground[cell] != LodSampler.NO_GROUND && pos.getY() <= this.ground[cell]) {
 			boolean pool = this.groundwork && (state.is(Blocks.CAVE_AIR) || state.getBlock() instanceof LiquidBlock);
@@ -320,9 +332,10 @@ final class TreeLevel implements WorldGenLevel {
 		return RandomSource.create(this.seed);
 	}
 
+	/** Filling chests and bee nests uses up random numbers, which decide where the next tree goes. */
 	@Override
 	public @Nullable BlockEntity getBlockEntity(final BlockPos pos) {
-		return null;
+		return pos.equals(this.entityPos) ? ((EntityBlock)this.entityState.getBlock()).newBlockEntity(pos, this.entityState) : null;
 	}
 
 	@Override

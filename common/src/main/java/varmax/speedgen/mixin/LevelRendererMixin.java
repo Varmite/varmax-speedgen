@@ -31,4 +31,13 @@ abstract class LevelRendererMixin {
 	) {
 		LodRenderer.INSTANCE.draw(renderPass);
 	}
+
+	/** Shader packs draw the sky, clouds and their light between solid and blended land. */
+	@Inject(method = "executeClassicTransparency", at = @At("HEAD"))
+	private void speedgen$drawWater(
+		final ChunkSectionsToRender chunkSectionsToRender, final ChunkSectionsToRender.ImprovedFogTextures improvedFogTextures,
+		final FeatureRenderDispatcher.PreparedFrame featureFrame, final RenderPass renderPass, final boolean hasWaterMask, final CallbackInfo ci
+	) {
+		LodRenderer.INSTANCE.drawWaterWithShaders(renderPass);
+	}
 }

@@ -22,11 +22,19 @@ dependencies {
 	minecraft "com.mojang:minecraft:${minecraft_version}"
 	implementation "net.fabricmc:fabric-loader:${loader_version}"
 	implementation "maven.modrinth:sodium:mc26.4-${sodium_version}-fabric"
+	// Optional: shader packs. The game only gets it for the "shaders" test, which needs a pack.
+	compileOnly "maven.modrinth:iris:${iris_version}-fabric"
+	gametestCompileOnly "maven.modrinth:iris:${iris_version}-fabric"
+	if (providers.environmentVariable('SPEEDGEN_PACK').present) {
+		gametestRuntimeOnly "maven.modrinth:iris:${iris_version}-fabric"
+	}
 	// Only the in-game test uses Fabric API; the mod itself needs nothing but the loader.
 	gametestImplementation "net.fabricmc.fabric-api:fabric-api:${fabric_api_version}"
 }
 
 sourceSets.test.java.srcDir rootProject.file('common/src/test/java')
+// The checks are programs with a main method, started by lodCheck; Gradle fails a build whose test task finds no tests.
+check.dependsOn = []
 
 tasks.register('lodCheck', JavaExec) {
 	description = 'Compares LOD heights with vanilla columns and prints timings.'

@@ -14,6 +14,6 @@ abstract class CameraMixin {
 	 */
 	@ModifyArg(method = "update", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/Camera;setupPerspective(FFFFF)V"), index = 1)
 	private float speedgen$extendFarPlane(final float depthFar) {
-		return LodRenderer.INSTANCE.active() ? LodRenderer.FAR_PLANE : depthFar;
+		return LodRenderer.INSTANCE.active() ? LodRenderer.farPlane(depthFar) : depthFar;
 	}
 }

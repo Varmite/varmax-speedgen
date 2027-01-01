@@ -13,12 +13,20 @@ uniform usamplerBuffer LodMaterials;
 uniform sampler2D Sampler2;
 
 // As few outputs as possible: writing them is what costs integrated graphics the most.
-layout(location = 0) out vec4 posAndLight;
-// Texture position in blocks, then how much haze covers the land.
-layout(location = 1) out vec3 uvAndHaze;
+#ifndef SOLID
+layout(location = 0) out vec3 position;
+#endif
+#ifdef FLAT
+// Land without textures: brightness, how much haze covers it, and its colour in the light of the sky.
+layout(location = 1) out vec2 shadeAndHaze;
+layout(location = 2) flat out vec3 flatColor;
+#else
+// Texture position in blocks, how much haze covers the land, brightness.
+layout(location = 1) out vec4 uvHazeShade;
 // x to z as in LodMaterials, w: flags in bits 0 to 4, face direction in 5 to 7, tint above.
 layout(location = 2) flat out uvec4 material;
 layout(location = 3) flat out vec4 lightAndFade;
+#endif
 
 // For each direction (up, north, south, west, east, down): x, y and z bits of the box corner each of the 4 vertices sits on.
 // Selected with comparisons, because indexing constant arrays is slow on integrated Intel graphics.
@@ -31,11 +39,16 @@ void main() {
     int direction = int(quad.x >> 28u) & 7;
     int vertex = (gl_VertexIndex + int(quad.x >> 31u)) & 3;
     int id = int(quad.w & 0xFFFFu);
+#ifdef FLAT
+    const bool fluid = false;
+    const bool glowing = false;
+#else
     material = id == 0 ? uvec4(0u) : texelFetch(LodMaterials, id);
     bool fluid = (material.w & 8u) != 0u;
     // Lava, see LodMaterials.
     bool glowing = (material.w & 24u) == 24u;
     material.w |= uint(direction) << 5u | quad.z << 8u;
+#endif
     float brightness = float(vertex == 0 ? quad.y >> 24u : vertex == 1 ? quad.z >> 24u : vertex == 2 ? (quad.w >> 16u) & 255u : quad.w >> 24u) / 255.0;
     float bottom = float(int(quad.y << 20u) >> 20);
     float top = float(int(quad.y << 8u) >> 20);
@@ -77,12 +90,25 @@ void main() {
         brightness *= ColorModulator.x > 1.5 ? 255.0 / 225.0 : 1.0;
         part = cell >> 5u;
     }
-    posAndLight = vec4(pos, glowing ? 1.0 : brightness);
+#ifndef SOLID
+    position = pos;
+#endif
     float distance = length(pos);
     float haze = max(1.0 - exp(-distance / ColorModulator.y), linear_fog_value(distance, FogEnvironmentalStart, FogEnvironmentalEnd));
-    uvAndHaze = vec3(blockUv, max(haze, linear_fog_value(distance, FogRenderDistanceStart, FogRenderDistanceEnd)));
-    lightAndFade = vec4(sample_lightmap(Sampler2, vec2(glowing ? 1.0 : 0.0, 1.0)).rgb, TextureMat[0][part.x + 2u * part.y]);
+    haze = max(haze, linear_fog_value(distance, FogRenderDistanceStart, FogRenderDistanceEnd));
+    vec3 light = sample_lightmap(Sampler2, vec2(glowing ? 1.0 : 0.0, 1.0)).rgb;
+#ifdef FLAT
+    shadeAndHaze = vec2(brightness, haze);
+    flatColor = vec3((quad.z >> 16u) & 255u, (quad.z >> 8u) & 255u, quad.z & 255u) / 255.0 * light;
+#else
+    uvHazeShade = vec4(blockUv, haze, glowing ? 1.0 : brightness);
+    lightAndFade = vec4(light, TextureMat[0][part.x + 2u * part.y]);
+#endif
     gl_Position = ProjMat * ModelViewMat * vec4(pos, 1.0);
     // Depth is reversed. LODs dissolve in front of a new chunk instead of flickering with it.
+#ifdef RENDERPEARL_DEPTH_IS_ZERO_TO_ONE
     gl_Position.z *= 1.0 + ColorModulator.w;
+#else
+    gl_Position.z += (gl_Position.z + gl_Position.w) * ColorModulator.w;
+#endif
 }

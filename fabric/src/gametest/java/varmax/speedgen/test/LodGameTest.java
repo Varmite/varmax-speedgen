@@ -5,6 +5,11 @@ import java.lang.management.BufferPoolMXBean;
 import java.lang.management.ManagementFactory;
 import com.sun.management.OperatingSystemMXBean;
 import com.sun.management.ThreadMXBean;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -24,6 +29,7 @@ import net.caffeinemc.mods.sodium.client.SodiumClientMod;
 import net.caffeinemc.mods.sodium.client.config.ConfigManager;
 import net.caffeinemc.mods.sodium.client.config.structure.OptionPage;
 import net.caffeinemc.mods.sodium.client.gui.VideoSettingsScreen;
+import net.irisshaders.iris.Iris;
 import net.minecraft.client.InactivityFpsLimit;
 import net.minecraft.client.TextureFilteringMethod;
 import net.minecraft.client.gui.screens.ConnectScreen;
@@ -182,6 +188,10 @@ public final class LodGameTest implements FabricClientGameTest {
 					this.shoot(context, world, "quality" + pixels, 700, 150, 500, 160, 10);
 					System.out.printf("[speedgen] window height %d, %s%n", context.computeOnClient(minecraft -> minecraft.getWindow().getHeight()), context.computeOnClient(minecraft -> LodRenderer.INSTANCE.stats()));
 				}
+				return;
+			}
+			if ("shaders".equals(System.getenv("SPEEDGEN_SCENES"))) {
+				this.shaders(context, world);
 				return;
 			}
 			if ("speed".equals(System.getenv("SPEEDGEN_SCENES"))) {
@@ -598,6 +608,65 @@ public final class LodGameTest implements FabricClientGameTest {
 				throw new AssertionError("LODs stay in memory after leaving");
 			}
 		}
+	}
+
+	/** The same views with LODs and with real chunks in their place, under the shader pack SPEEDGEN_PACK points to. */
+	private void shaders(final ClientGameTestContext context, final TestSingleplayerContext world) {
+		Path pack = Path.of(System.getenv("SPEEDGEN_PACK"));
+		context.runOnClient(minecraft -> {
+			try {
+				Files.copy(pack, Iris.getShaderpacksDirectory().resolve(pack.getFileName()), StandardCopyOption.REPLACE_EXISTING);
+				Iris.getIrisConfig().setShaderPackName(pack.getFileName().toString());
+				Iris.getIrisConfig().setShadersEnabled(true);
+				// Reloading reads the file again.
+				Iris.getIrisConfig().save();
+				Iris.reload();
+			} catch (IOException e) {
+				throw new UncheckedIOException(e);
+			}
+			minecraft.getWindow().setWindowed(1280, 720);
+		});
+		if (System.getenv("SPEEDGEN_COST") != null) {
+			// What LODs cost under this pack: without them, then with them, twice, at the size people play at.
+			context.runOnClient(minecraft -> {
+				minecraft.getWindow().setWindowed(2560, 1440);
+				minecraft.options.renderDistance().set(8);
+			});
+			world.getServer().runCommand("execute as @a at @s run tp @s 700 150 500 160 10");
+			for (int i = 0; i < 2; i++) {
+				int on = 1 - i;
+				context.runOnClient(minecraft -> LodOption.ENABLED.set(on));
+				if (on == 1) {
+					this.shoot(context, world, "cost_lods" + i, 700, 150, 500, 160, 10);
+				} else {
+					context.waitTicks(40);
+					context.takeScreenshot(TestScreenshotOptions.of("cost_plain" + i).withSize(1280, 720));
+				}
+				long start = System.nanoTime();
+				while (System.nanoTime() - start < 6_000_000_000L) {
+					context.waitTick();
+				}
+				System.out.printf("[speedgen] LODs %s: %d fps, %s%n", on == 1 ? "on" : "off", context.computeOnClient(minecraft -> minecraft.getFps()), on == 1 ? context.computeOnClient(minecraft -> LodRenderer.INSTANCE.stats()) : "");
+			}
+			return;
+		}
+		int[] forest = world.getServer().computeOnServer(server -> TreeCheck.findForest(server.overworld()));
+		int[] village = world.getServer().computeOnServer(server -> TreeCheck.findVillage(server.overworld()));
+		for (int distance : new int[]{2, 12}) {
+			context.runOnClient(minecraft -> minecraft.options.renderDistance().set(distance));
+			this.shoot(context, world, "shaders_land" + distance, 700, 150, 500, 160, 10);
+			if (!Iris.isPackInUseQuick()) {
+				throw new AssertionError("The shader pack is not in use: " + Iris.getStoredError());
+			}
+			this.shoot(context, world, "shaders_water" + distance, 0, 80, 0, 0, 12);
+			this.shoot(context, world, "shaders_forest" + distance, forest[0], forest[1] + 30, forest[2], 0, 10);
+			this.shoot(context, world, "shaders_village" + distance, village[0], village[1] + 12, village[2] - 45, 0, 15);
+		}
+		context.runOnClient(minecraft -> minecraft.options.renderDistance().set(4));
+		world.getServer().runCommand("time set 12800");
+		this.shoot(context, world, "shaders_dusk", 700, 150, 500, 160, 10);
+		world.getServer().runCommand("time set midnight");
+		this.shoot(context, world, "shaders_night", 700, 150, 500, 160, 10);
 	}
 
 	private void wide(final ClientGameTestContext context, final TestSingleplayerContext world) {

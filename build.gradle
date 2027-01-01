@@ -15,7 +15,7 @@ subprojects {
 
 	processResources {
 		from rootProject.file('LICENSE')
-		def props = [version: project.version, minecraft_version: minecraft_version, loader_version: loader_version, sodium_version: sodium_version]
+		def props = [version: project.version, minecraft_version: minecraft_version, loader_version: loader_version, sodium_version: sodium_version, iris_version: iris_version.split('\\+')[0]]
 		inputs.properties props
 		filesMatching('fabric.mod.json') { expand props }
 	}
