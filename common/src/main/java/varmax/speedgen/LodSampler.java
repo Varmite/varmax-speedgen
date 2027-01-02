@@ -298,7 +298,8 @@ public final class LodSampler {
 					if (likely > from && this.scan(density, fluids, columns, blockX, blockZ, endX - blockX, endZ - blockZ, likely, to, stepY, maxY, ground)) {
 						continue;
 					}
-					if (!this.scan(density, fluids, columns, blockX, blockZ, endX - blockX, endZ - blockZ, from, to, stepY, maxY, ground)) {
+					// Columns without land are looked at once more over all heights, unless these were all.
+					if (!this.scan(density, fluids, columns, blockX, blockZ, endX - blockX, endZ - blockZ, from, to, stepY, maxY, ground) && (from > minY || to < maxY)) {
 						for (int x = blockX; x < endX; x++) {
 							for (int z = blockZ; z < endZ; z++) {
 								if (ground[x * size + z] == NO_GROUND) {

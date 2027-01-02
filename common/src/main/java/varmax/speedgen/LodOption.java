@@ -17,7 +17,7 @@ public enum LodOption {
 	/** Doubles with every step, see {@link #chunks}; the last one is the whole world. */
 	DISTANCE(16, 0, 16),
 	/** How many pixels wide a block of distant terrain may look before it is split into finer ones. */
-	PIXELS_PER_BLOCK(16, 4, 64),
+	PIXELS_PER_BLOCK(16, 2, 64),
 	/** How long a change of detail takes, in tenths of a second. */
 	FADE_TENTHS(10, 0, 50),
 	/** Half the cores by default, so chunk generation and meshing keep the rest. */

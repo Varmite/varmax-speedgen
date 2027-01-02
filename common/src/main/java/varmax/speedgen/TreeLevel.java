@@ -284,8 +284,9 @@ final class TreeLevel implements WorldGenLevel {
 
 	/** Copies what features did to the top of a block column to a cell of a coarse tile. */
 	void copyTop(final int x, final int z, final int index, final int[] ground, final BlockState[] surface) {
-		int cell = this.cell(x, z);
-		if (this.reshaped.contains(cell)) {
+		// Not cell(), which would fill in land that nothing grew on.
+		int cell = this.column(x, z);
+		if (cell >= 0 && this.reshaped.contains(cell)) {
 			BlockState top = this.surface(cell);
 			// Not the bit of dirt under each trunk.
 			if (this.undug.containsKey(cell) || top != null && !top.is(Blocks.DIRT)) {

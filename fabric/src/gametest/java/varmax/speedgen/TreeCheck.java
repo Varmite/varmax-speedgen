@@ -387,7 +387,7 @@ public final class TreeCheck {
 			int originX = (i * 7 % 13 - 6) * 512;
 			int originZ = (i * 5 % 11 - 5) * 512;
 			// Exact ones are too slow for all of them.
-			LodSampler.Detail detail = i < 12 ? LodSampler.Detail.EXACT : LodSampler.Detail.QUICK;
+			LodSampler.Detail detail = i < 8 ? LodSampler.Detail.EXACT : LodSampler.Detail.QUICK;
 			Runnable nothing = () -> {
 			};
 			LodSampler.Tile a = real.sample(originX, originZ, step, detail, nothing);

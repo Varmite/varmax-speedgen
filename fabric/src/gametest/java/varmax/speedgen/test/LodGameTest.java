@@ -182,7 +182,7 @@ public final class LodGameTest implements FabricClientGameTest {
 			}
 			if ("quality".equals(System.getenv("SPEEDGEN_SCENES"))) {
 				context.runOnClient(minecraft -> minecraft.getWindow().setWindowed(1920, 1080));
-				for (int pixels : new int[]{64, 32, 16, 8}) {
+				for (int pixels : new int[]{64, 32, 16, 8, LodOption.PIXELS_PER_BLOCK.min}) {
 					context.runOnClient(minecraft -> LodOption.PIXELS_PER_BLOCK.set(pixels));
 					context.waitTicks(5);
 					this.shoot(context, world, "quality" + pixels, 700, 150, 500, 160, 10);
