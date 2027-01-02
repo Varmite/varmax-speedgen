@@ -9,6 +9,7 @@ import net.minecraft.core.HolderLookup;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.data.registries.VanillaRegistries;
 import net.minecraft.server.Bootstrap;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.LevelHeightAccessor;
 import net.minecraft.world.level.chunk.CarvingMask;
 import net.minecraft.world.level.dimension.DimensionType;
@@ -24,6 +25,7 @@ public final class LodSamplerCheck {
 	public static void main(final String[] args) {
 		LodHorizonCheck.main(args);
 		LodShaderPatchCheck.main(args);
+		checkOrder();
 		SharedConstants.tryDetectVersion();
 		Bootstrap.bootStrap();
 		HolderLookup.Provider registries = VanillaRegistries.createWorldLookup();
@@ -33,6 +35,23 @@ public final class LodSamplerCheck {
 		buildOthers(registries, (NoiseBasedChunkGenerator)dimensions.get(LevelStem.OVERWORLD).generator(), dimensions.get(LevelStem.OVERWORLD).type().value());
 		if (!ok) {
 			throw new AssertionError("LOD heights do not match vanilla");
+		}
+	}
+
+	/** LODs and real chunks are only alike if every chunk comes after its neighbours of lower rank in both. */
+	private static void checkOrder() {
+		List<ChunkPos> sweep = DecorationOrder.sweep(-5, -5, 6, 6);
+		for (ChunkPos chunk : sweep) {
+			List<ChunkPos> needed = DecorationOrder.needs(chunk, false).decorated().stream().map(away -> new ChunkPos(chunk.x() + away.x(), chunk.z() + away.z())).toList();
+			for (ChunkPos other : needed) {
+				boolean late = sweep.contains(other) && sweep.indexOf(other) > sweep.indexOf(chunk);
+				if (late || other.getChessboardDistance(chunk) > DecorationOrder.REACH) {
+					throw new AssertionError("Chunk " + other + " has to be decorated before " + chunk);
+				}
+			}
+			if (!needed.getLast().equals(chunk)) {
+				throw new AssertionError("Chunk " + chunk + " is not decorated last");
+			}
 		}
 	}
 

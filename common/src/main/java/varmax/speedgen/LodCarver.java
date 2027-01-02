@@ -36,7 +36,7 @@ final class LodCarver {
 	}
 
 	/** The last chunks asked for. */
-	private static final class Cache<T> {
+	static final class Cache<T> {
 		private final Long2ObjectLinkedOpenHashMap<T> values = new Long2ObjectLinkedOpenHashMap<>();
 		private final int size;
 

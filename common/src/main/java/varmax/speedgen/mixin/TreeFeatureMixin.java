@@ -15,17 +15,17 @@ import varmax.speedgen.LodTrees;
 
 @Mixin(TreeFeature.class)
 abstract class TreeFeatureMixin {
-	/** Leaf distances and neighbour updates take almost half the time of a tree and cannot be seen on LODs. */
+	/** Leaf distances and neighbour updates take almost half the time of a tree and cannot be seen on LODs, unless there are vines. */
 	@WrapOperation(method = "place", at = @At(value = "INVOKE", target = "Ljava/util/Optional;map(Ljava/util/function/Function;)Ljava/util/Optional;"))
 	private Optional<?> speedgen$skipUpdates(
 		final Optional<?> bounds, final Function<?, ?> update, final Operation<Optional<?>> original, @Local(argsOnly = true) final WorldGenLevel level
 	) {
-		return LodTrees.isLodLevel(level) ? Optional.of(true) : original.call(bounds, update);
+		return bounds.isEmpty() && LodTrees.isLodLevel(level) ? Optional.of(true) : original.call(bounds, update);
 	}
 
 	/** Only needed for those updates. */
 	@WrapOperation(method = "place", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/level/levelgen/structure/BoundingBox;encapsulatingPositions(Ljava/lang/Iterable;)Ljava/util/Optional;"))
 	private Optional<BoundingBox> speedgen$skipBounds(final Iterable<BlockPos> positions, final Operation<Optional<BoundingBox>> original, @Local(argsOnly = true) final WorldGenLevel level) {
-		return LodTrees.isLodLevel(level) ? Optional.empty() : original.call(positions);
+		return LodTrees.needsUpdates(level) ? original.call(positions) : Optional.empty();
 	}
 }

@@ -44,21 +44,22 @@ public final class TreeCheck {
 	public static void compareForests(final ServerLevel level) {
 		int real = 0;
 		int same = 0;
+		int trunks = 0;
+		int coarse = 0;
 		for (ResourceKey<Biome> biome : List.of(Biomes.FOREST, Biomes.BIRCH_FOREST, Biomes.TAIGA, Biomes.SAVANNA, Biomes.DARK_FOREST)) {
 			for (int start = 0; start < 3; start++) {
 				BlockPos found = level.findClosestBiome3d(holder -> holder.is(biome), new BlockPos(start * 3000, 80, start * 3000), 6400, 32, 64).getFirst();
 				int[] result = compare(level, biome.identifier().getPath(), found.getX() >> 6 << 6, found.getZ() >> 6 << 6);
-				// Crowded dark forests grow differently in vanilla too, depending on which chunk generates first.
-				if (biome != Biomes.DARK_FOREST) {
-					real += result[0];
-					same += result[1];
-				}
+				real += result[0];
+				same += result[1];
+				trunks += result[2];
+				coarse += result[3];
 			}
 		}
 		comparePlants(level);
-		System.out.printf("[speedgen] %d of %d real logs are in the same place in LODs%n", same, real);
-		// Vanilla itself only repeats about 56 % when the chunks generate in the opposite order.
-		if (same < real * 0.6) {
+		System.out.printf("[speedgen] %d of %d real logs are in the same place in LODs, and %d of %d trunks in coarse ones%n", same, real, coarse, trunks);
+		// The same order on both sides leaves only differences in the land itself.
+		if (same < real * 0.95 || coarse < trunks * 0.95) {
 			throw new AssertionError("LOD trees do not match the generated ones");
 		}
 	}
@@ -385,8 +386,12 @@ public final class TreeCheck {
 			int step = 1 << i % 4;
 			int originX = (i * 7 % 13 - 6) * 512;
 			int originZ = (i * 5 % 11 - 5) * 512;
-			LodSampler.Tile a = real.sample(originX, originZ, step);
-			LodSampler.Tile b = remote.sample(originX, originZ, step);
+			// Exact ones are too slow for all of them.
+			LodSampler.Detail detail = i < 12 ? LodSampler.Detail.EXACT : LodSampler.Detail.QUICK;
+			Runnable nothing = () -> {
+			};
+			LodSampler.Tile a = real.sample(originX, originZ, step, detail, nothing);
+			LodSampler.Tile b = remote.sample(originX, originZ, step, detail, nothing);
 			boolean same = Arrays.equals(a.ground(), b.ground()) && Arrays.equals(a.water(), b.water()) && Arrays.equals(a.surface(), b.surface())
 				&& Arrays.deepEquals(a.growth().runs(), b.growth().runs()) && a.growth().models().equals(b.growth().models());
 			if (!same) {
@@ -425,7 +430,8 @@ public final class TreeCheck {
 		for (int i = 0; i < 144; i++) {
 			int originX = (i % 12 - 6) * 256;
 			int originZ = (i / 12 - 6) * 256;
-			LodSampler.Tile tile = sampler.sample(originX, originZ, 4);
+			LodSampler.Tile tile = sampler.sample(originX, originZ, 4, LodSampler.Detail.QUICK, () -> {
+			});
 			int count = 0;
 			long sumX = 0;
 			long sumY = 0;
@@ -518,10 +524,20 @@ public final class TreeCheck {
 		real.forEach(pos -> realColumns.add(BlockPos.asLong(pos.getX(), 0, pos.getZ())));
 		grown.forEach(pos -> grownColumns.add(BlockPos.asLong(pos.getX(), 0, pos.getZ())));
 		int columns = realColumns.size();
+		int coarse = 0;
+		for (int step = 2; step <= LodTrees.MAX_STEP; step *= 2) {
+			int size = LodSampler.CELLS * step;
+			int cornerX = Math.floorDiv(originX, size) * size;
+			int cornerZ = Math.floorDiv(originZ, size) * size;
+			LodTrees.Run[][] runs = sampler(level).sample(cornerX, cornerZ, step).growth().runs();
+			for (long column : realColumns) {
+				coarse += runs != null && runs[((BlockPos.getX(column) - cornerX) / step + 1) * LodMesher.SIZE + (BlockPos.getZ(column) - cornerZ) / step + 1] != null ? 1 : 0;
+			}
+		}
 		realColumns.retainAll(grownColumns);
 		System.out.printf("[speedgen] %s: %d real logs, %d LOD logs, %d same block; %d real trunk columns, %d LOD, %d same; ground error in 2-block steps %s; %d biome errors%n",
 			name, real.size(), grown.size(), both.size(), columns, grownColumns.size(), realColumns.size(), groundErrors, biomeErrors);
-		return new int[]{real.size(), both.size()};
+		return new int[]{real.size(), both.size(), columns * 3, coarse};
 	}
 
 	/** Places in long caves around the origin, with the direction to look in. */

@@ -14,17 +14,21 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.IntConsumer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderSet;
+import net.minecraft.resources.Identifier;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.util.RandomSource;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.EmptyBlockGetter;
 import net.minecraft.world.level.WorldGenLevel;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.BiomeResolver;
 import net.minecraft.world.level.biome.FeatureSorter;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.ChorusFlowerBlock;
 import net.minecraft.world.level.block.ChorusPlantBlock;
@@ -37,6 +41,8 @@ import net.minecraft.world.level.chunk.ChunkGenerator;
 import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.level.levelgen.GenerationStep;
 import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
+import net.minecraft.world.level.levelgen.PositionalRandomFactory;
+import net.minecraft.world.level.levelgen.RandomState;
 import net.minecraft.world.level.levelgen.WorldgenRandom;
 import net.minecraft.world.level.levelgen.XoroshiroRandomSource;
 import net.minecraft.world.level.levelgen.feature.AbstractHugeMushroomFeature;
@@ -53,14 +59,19 @@ import net.minecraft.world.level.levelgen.feature.Feature;
 import net.minecraft.world.level.levelgen.feature.FallenTreeFeature;
 import net.minecraft.world.level.levelgen.feature.IcebergFeature;
 import net.minecraft.world.level.levelgen.feature.LakeFeature;
+import net.minecraft.world.level.levelgen.feature.OreFeature;
 import net.minecraft.world.level.levelgen.feature.SimpleBlockFeature;
+import net.minecraft.world.level.levelgen.feature.SnowAndFreezeFeature;
 import net.minecraft.world.level.levelgen.feature.SpikeFeature;
 import net.minecraft.world.level.levelgen.feature.TemplateFeature;
 import net.minecraft.world.level.levelgen.feature.TreeFeature;
+import net.minecraft.world.level.levelgen.feature.VegetationPatchFeature;
 import net.minecraft.world.level.levelgen.feature.VinesFeature;
 import net.minecraft.world.level.levelgen.feature.stateproviders.BlockStateProvider;
 import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager;
 import net.minecraft.world.level.levelgen.placement.FeaturePlacer;
+import net.minecraft.world.level.levelgen.placement.EnvironmentScanPlacement;
+import net.minecraft.world.level.levelgen.placement.HeightmapPlacement;
 import net.minecraft.world.level.levelgen.placement.PlacedFeature;
 import net.minecraft.world.level.levelgen.structure.BoundingBox;
 import net.minecraft.world.level.levelgen.structure.StructurePiece;
@@ -73,6 +84,11 @@ import org.slf4j.Logger;
 public final class LodTrees {
 	/** Largest cell size that gets every tree where it really grows; coarser tiles use {@link #canopy}. */
 	static final int MAX_STEP = 8;
+	/** Blocks around a tile whose trees count too: they can lean in from the next chunk, and where those stand depends on the one after that. */
+	static final int BORDER = 32;
+	/** What is worth placing on a first look at coarse land. */
+	private static final Set<Kind> QUICK = EnumSet.of(Kind.GROUNDWORK, Kind.TREE, Kind.ISLAND, Kind.LANDMARK);
+	private static final Set<Block> SOIL = Set.of(Blocks.DIRT, Blocks.GRAVEL, Blocks.CLAY);
 	/** End cities stand out against nothing but sky, so they stay visible for longer, see {@link #outlines}. */
 	private static final int MAX_CITY_STEP = 32;
 	/** Bridges are thinner than this, and would look as wide as towers in coarse cells. */
@@ -87,6 +103,7 @@ public final class LodTrees {
 	private static final Canopy NO_CANOPY = new Canopy(0.0F, 0, null, new Run[0]);
 
 	private final NoiseBasedChunkGenerator generator;
+	private final PositionalRandomFactory regionRandom;
 	private final long seed;
 	private final @Nullable LodSource source;
 	private final DimensionType dimension;
@@ -97,9 +114,13 @@ public final class LodTrees {
 	private final Map<CanopyKey, Canopy> canopies = new ConcurrentHashMap<>();
 	private final Set<PlacedFeature> reported = ConcurrentHashMap.newKeySet();
 
-	private enum Kind { TREE, WATER_PLANT, LAND_PLANT, GROUND, ISLAND, GROUNDWORK, LANDMARK }
+	private enum Kind { TREE, WATER_PLANT, LAND_PLANT, GROUND, ISLAND, GROUNDWORK, LANDMARK, FROST }
 
 	private record Planting(int step, int index, PlacedFeature feature, Kind kind) {
+		/** Whether it looks for caves, which takes long and finds few. */
+		private boolean searches() {
+			return this.feature.placement().stream().anyMatch(EnvironmentScanPlacement.class::isInstance);
+		}
 	}
 
 	/** What to put on the land. */
@@ -112,7 +133,7 @@ public final class LodTrees {
 				case WATER_PLANT -> this.waterPlants;
 				case LAND_PLANT -> this.landPlants;
 				case GROUNDWORK, LANDMARK -> this.structures;
-				case GROUND, ISLAND -> true;
+				case GROUND, ISLAND, FROST -> true;
 			};
 		}
 	}
@@ -134,8 +155,9 @@ public final class LodTrees {
 
 	LodTrees(
 		final NoiseBasedChunkGenerator generator, final long seed, final DimensionType dimension, final @Nullable LodSource source,
-		final Contents contents, final LodSampler sampler
+		final Contents contents, final LodSampler sampler, final RandomState randomState
 	) {
+		this.regionRandom = randomState.getOrCreateRandomFactory(Identifier.withDefaultNamespace("worldgen_region_random"));
 		this.contents = contents;
 		this.end = sampler.isEnd();
 		this.structures = contents.structures && source != null ? new LodStructures(source, dimension, sampler) : null;
@@ -151,8 +173,11 @@ public final class LodTrees {
 			List<PlacedFeature> features = steps.get(step).features();
 			for (int index = 0; index < features.size(); index++) {
 				List<Feature> parts = features.get(index).getFeatures().map(Holder::value).toList();
-				Kind kind = parts.stream().anyMatch(DiskFeature.class::isInstance) ? Kind.GROUND
+				// Patches of moss in pale gardens; those in caves are not seen.
+				boolean moss = parts.stream().anyMatch(VegetationPatchFeature.class::isInstance) && features.get(index).placement().stream().anyMatch(HeightmapPlacement.class::isInstance);
+				Kind kind = moss || parts.stream().anyMatch(DiskFeature.class::isInstance) || source != null && parts.stream().allMatch(LodTrees::isSoil) ? Kind.GROUND
 					: parts.stream().anyMatch(EndIslandFeature.class::isInstance) ? Kind.ISLAND
+					: parts.stream().anyMatch(SnowAndFreezeFeature.class::isInstance) ? Kind.FROST
 					: parts.stream().anyMatch(LodTrees::isAquatic) ? Kind.WATER_PLANT
 					: parts.stream().anyMatch(LodTrees::isTree) ? Kind.TREE
 					: parts.stream().anyMatch(LodTrees::isGroundwork) ? Kind.GROUNDWORK
@@ -164,6 +189,11 @@ public final class LodTrees {
 				}
 			}
 		}
+	}
+
+	/** Blobs of dirt, gravel or clay in the rock: plants grow on them but not on stone. Those that depend on air nearby would need every cave, but none of vanilla's soil does. */
+	private static boolean isSoil(final Feature feature) {
+		return feature instanceof OreFeature ore && ore.discardChanceOnAirExposure() == 0.0F && ore.targetStates().stream().allMatch(target -> SOIL.contains(target.state().getBlock()));
 	}
 
 	/** Lava pools, boulders and icebergs, which are there before anything gets built on them. */
@@ -205,6 +235,16 @@ public final class LodTrees {
 	/** For mixins, which cannot see the level itself. */
 	public static boolean isLodLevel(final Object level) {
 		return level instanceof TreeLevel;
+	}
+
+	/** Whether updates after a tree has grown would change more than its leaves' distances. */
+	public static boolean needsUpdates(final WorldGenLevel level) {
+		if (!(level instanceof TreeLevel lods)) {
+			return true;
+		}
+		boolean fragile = lods.fragile;
+		lods.fragile = false;
+		return fragile;
 	}
 
 	public static ChunkGenerator generatorOf(final WorldGenLevel level) {
@@ -250,7 +290,12 @@ public final class LodTrees {
 	/** The structures on and around a tile. */
 	List<StructureStart> structures(final int originX, final int originZ, final int step) {
 		int span = LodSampler.CELLS * step;
-		return this.structures == null || step > (this.end ? MAX_CITY_STEP : MAX_STEP) ? List.of() : this.structures.near(originX - 16, originZ - 16, originX + span + 15, originZ + span + 15);
+		return this.structures == null || step > (this.end ? MAX_CITY_STEP : MAX_STEP) ? List.of() : this.structures.near(originX - BORDER, originZ - BORDER, originX + span + BORDER - 1, originZ + span + BORDER - 1);
+	}
+
+	/** Those that can shape an area's land. */
+	List<StructureStart> structuresIn(final int minX, final int minZ, final int maxX, final int maxZ) {
+		return this.structures == null ? List.of() : this.structures.near(minX - LodStructures.BEARD_RADIUS, minZ - LodStructures.BEARD_RADIUS, maxX + LodStructures.BEARD_RADIUS, maxZ + LodStructures.BEARD_RADIUS);
 	}
 
 	/** The boxes around the parts of buildings, moved to whole cells. */
@@ -295,14 +340,17 @@ public final class LodTrees {
 		return result.toArray(Run[]::new);
 	}
 
-	Growth grow(final TreeLevel level, final Set<Holder<Biome>> biomes, final List<StructureStart> starts, final int originX, final int originZ, final int step) {
+	/** {@code ground} is that of the tile's cells, which starts {@code border} cells before its origin. {@code pause} runs between chunks; without it coarse land gets only trees and buildings. */
+	Growth grow(
+		final TreeLevel level, final Set<Holder<Biome>> biomes, final List<StructureStart> starts, final int originX, final int originZ, final int step, final int[] ground, final int border,
+		final @Nullable Runnable pause
+	) {
 		int span = LodSampler.CELLS * step;
 		if (step == MAX_STEP) {
-			return new Growth(this.crowns(level, biomes, starts, originX, originZ), new Long2ObjectOpenHashMap<>());
+			return new Growth(this.crowns(level, biomes, starts, originX, originZ, pause), new Long2ObjectOpenHashMap<>());
 		}
-		this.plant(level, biomes, originX - 16 >> 4, originZ - 16 >> 4, originX + span >> 4, originZ + span >> 4, EnumSet.of(Kind.GROUNDWORK));
-		this.build(level, starts, originX - 16 >> 4, originZ - 16 >> 4, originX + span >> 4, originZ + span >> 4);
-		this.plant(level, biomes, originX - 16 >> 4, originZ - 16 >> 4, originX + span >> 4, originZ + span >> 4, step <= MAX_PLANT_STEP ? EnumSet.complementOf(EnumSet.of(Kind.GROUNDWORK)) : EnumSet.of(Kind.TREE, Kind.ISLAND, Kind.LANDMARK));
+		this.plant(level, biomes, starts, pause == null && step > MAX_PLANT_STEP ? QUICK : EnumSet.allOf(Kind.class), pause, finished -> {
+		});
 		Long2ObjectOpenHashMap<BlockState> models = new Long2ObjectOpenHashMap<>();
 		if (level.blocks.isEmpty()) {
 			return new Growth(null, models);
@@ -317,10 +365,18 @@ public final class LodTrees {
 			int x = Math.floorDiv(BlockPos.getX(pos) - originX, step) + 1;
 			int z = Math.floorDiv(BlockPos.getZ(pos) - originZ, step) + 1;
 			BlockState state = entry.getValue();
-			if (step <= MAX_PLANT_STEP && x > 0 && z > 0 && x <= LodSampler.CELLS && z <= LodSampler.CELLS && !isVisible(state) && state.getRenderShape() == RenderShape.MODEL) {
-				models.put(pos, state);
-			}
 			boolean built = level.built.contains(pos);
+			if (!built && isFrost(state)) {
+				return;
+			}
+			if (step <= MAX_PLANT_STEP && x > 0 && z > 0 && x <= LodSampler.CELLS && z <= LodSampler.CELLS && !isVisible(state) && state.getRenderShape() == RenderShape.MODEL) {
+				// Plants stand on the cell as it is drawn.
+				int drawn = ground[(x - 1 + border) * (LodSampler.CELLS + 2 * border) + z - 1 + border];
+				int land = level.groundAt(BlockPos.getX(pos), BlockPos.getZ(pos));
+				// At the rims of islands only one of them may be there.
+				int lift = step == 1 || built || drawn == LodSampler.NO_GROUND || land == LodSampler.NO_GROUND ? 0 : drawn - land;
+				models.put(BlockPos.asLong(BlockPos.getX(pos), BlockPos.getY(pos) + lift, BlockPos.getZ(pos)), state);
+			}
 			if (x >= 0 && z >= 0 && x < LodMesher.SIZE && z < LodMesher.SIZE && (isVisible(state) || built && step > MAX_PLANT_STEP && fills(state))) {
 				int key = x * LodMesher.SIZE + z << Y_BITS | (BlockPos.getY(pos) + Y_OFFSET) / layer;
 				// Trunks and walls are thinner than coarse cells but still have to hold up crowns and roofs.
@@ -341,6 +397,13 @@ public final class LodTrees {
 			int bottom = (keys[start] & (1 << Y_BITS) - 1) * layer - Y_OFFSET;
 			column.add(new Run(bottom, bottom + (i - start) * layer, state));
 			if (i == keys.length || keys[i] >> Y_BITS != cell) {
+				// On slopes the cell can be lower than the block that a trunk or wall stands on.
+				Run first = column.getFirst();
+				int top = ground[(cell / LodMesher.SIZE - 1 + border) * (LodSampler.CELLS + 2 * border) + cell % LodMesher.SIZE - 1 + border];
+				int floor = top + 1;
+				if (step > 1 && top != LodSampler.NO_GROUND && !(first.state.getBlock() instanceof LeavesBlock) && first.bottom > floor && first.bottom - floor <= 2 * step) {
+					column.set(0, new Run(floor, first.top, first.state));
+				}
 				result[cell] = column.toArray(Run[]::new);
 				column.clear();
 			}
@@ -349,7 +412,7 @@ public final class LodTrees {
 	}
 
 	/** One box of leaves per cell that a tree stands in or that leaves mostly cover, and one with a roof per cell of a building. */
-	private Run[] @Nullable [] crowns(final TreeLevel level, final Set<Holder<Biome>> biomes, final List<StructureStart> starts, final int originX, final int originZ) {
+	private Run[] @Nullable [] crowns(final TreeLevel level, final Set<Holder<Biome>> biomes, final List<StructureStart> starts, final int originX, final int originZ, final @Nullable Runnable pause) {
 		int cells = LodMesher.SIZE * LodMesher.SIZE;
 		// One bit per block column of a cell.
 		long[] columns = new long[cells];
@@ -360,12 +423,12 @@ public final class LodTrees {
 		Arrays.fill(bottoms, Integer.MAX_VALUE);
 		Arrays.fill(tops, Integer.MIN_VALUE);
 		Building[] buildings = new Building[cells];
-		int lastChunk = originX + LodSampler.CELLS * MAX_STEP >> 4;
-		for (int chunkX = originX - 16 >> 4; chunkX <= lastChunk; chunkX++) {
-			this.plant(level, biomes, chunkX, originZ - 16 >> 4, chunkX, originZ + LodSampler.CELLS * MAX_STEP >> 4, EnumSet.of(Kind.GROUNDWORK));
-			this.build(level, starts, chunkX, originZ - 16 >> 4, chunkX, originZ + LodSampler.CELLS * MAX_STEP >> 4);
-			this.plant(level, biomes, chunkX, originZ - 16 >> 4, chunkX, originZ + LodSampler.CELLS * MAX_STEP >> 4, EnumSet.of(Kind.TREE, Kind.ISLAND, Kind.LANDMARK));
+		// Thousands of trees would not fit in memory at once.
+		this.plant(level, biomes, starts, pause == null ? QUICK : EnumSet.allOf(Kind.class), pause, finished -> {
 			level.blocks.long2ObjectEntrySet().fastForEach(entry -> {
+				if (BlockPos.getX(entry.getLongKey()) >= finished) {
+					return;
+				}
 				int blockX = BlockPos.getX(entry.getLongKey()) - originX + MAX_STEP;
 				int blockZ = BlockPos.getZ(entry.getLongKey()) - originZ + MAX_STEP;
 				BlockState state = entry.getValue();
@@ -381,7 +444,7 @@ public final class LodTrees {
 					}
 					return;
 				}
-				if (!isVisible(state)) {
+				if (!isVisible(state) || isFrost(state)) {
 					return;
 				}
 				trunks[cell] |= isTrunk(state);
@@ -393,10 +456,9 @@ public final class LodTrees {
 					leaves[cell] = leaves[cell] == null ? state : leaves[cell];
 				}
 			});
-			// Thousands of trees would not fit in memory at once.
-			level.blocks.clear();
-			level.built.clear();
-		}
+			level.blocks.long2ObjectEntrySet().removeIf(entry -> BlockPos.getX(entry.getLongKey()) < finished);
+			level.built.removeIf(pos -> BlockPos.getX(pos) < finished);
+		});
 		Run[][] result = new Run[cells][];
 		for (int cell = 0; cell < cells; cell++) {
 			int covered = Long.bitCount(columns[cell]);
@@ -449,48 +511,65 @@ public final class LodTrees {
 		return state.is(BlockTags.LOGS) || state.is(Blocks.MUSHROOM_STEM);
 	}
 
-	private void build(final TreeLevel level, final List<StructureStart> starts, final int minChunkX, final int minChunkZ, final int maxChunkX, final int maxChunkZ) {
-		for (int chunkX = minChunkX; chunkX <= maxChunkX && !starts.isEmpty(); chunkX++) {
-			for (int chunkZ = minChunkZ; chunkZ <= maxChunkZ; chunkZ++) {
-				this.structures.build(level, starts, chunkX, chunkZ);
-			}
-		}
+	/** Snow and ice only matter to what grows next to them; the mesher has its own. */
+	private static boolean isFrost(final BlockState state) {
+		return state.is(Blocks.SNOW) || state.is(Blocks.ICE);
 	}
 
-	private void plant(
-		final TreeLevel level, final Set<Holder<Biome>> biomes, final int minChunkX, final int minChunkZ, final int maxChunkX, final int maxChunkZ, final Set<Kind> kinds
-	) {
-		List<Planting> local = this.plantings.stream().filter(planting -> kinds.contains(planting.kind) && this.contents.has(planting.kind) && biomes.stream().anyMatch(biome -> this.grows(biome, planting))).toList();
-		if (local.isEmpty()) {
+	/**
+	 * Chunk by chunk, each in the order of ChunkGenerator.applyBiomeDecoration, because everything placed can block what comes later.
+	 * From time to time, {@code harvest} hears west of which block column nothing will change any more.
+	 */
+	private void plant(final TreeLevel level, final Set<Holder<Biome>> biomes, final List<StructureStart> starts, final Set<Kind> kinds, final @Nullable Runnable pause, final IntConsumer harvest) {
+		boolean freezes = biomes.stream().anyMatch(biome -> level.mayFreeze(biome.value()));
+		List<Planting> local = this.plantings.stream().filter(planting -> kinds.contains(planting.kind) && this.contents.has(planting.kind) && (planting.kind != Kind.FROST || freezes) && (pause != null || !planting.searches()) && biomes.stream().anyMatch(biome -> this.grows(biome, planting))).toList();
+		if (local.isEmpty() && starts.isEmpty()) {
 			return;
 		}
 		FeaturePlacer placer = new FeaturePlacer(level, this.generator);
 		WorldgenRandom random = new WorldgenRandom(new XoroshiroRandomSource(0L));
-		for (int chunkX = minChunkX; chunkX <= maxChunkX; chunkX++) {
-			for (int chunkZ = minChunkZ; chunkZ <= maxChunkZ; chunkZ++) {
-				BlockPos origin = new BlockPos(chunkX * 16, this.dimension.minY(), chunkZ * 16);
-				long decorationSeed = random.setDecorationSeed(this.seed, origin.getX(), origin.getZ());
-				for (Planting planting : local) {
-					random.setFeatureSeed(decorationSeed, planting.index, planting.step);
-					level.landmark = planting.kind == Kind.LANDMARK;
-					level.groundwork = planting.kind == Kind.GROUNDWORK;
-					// Keeps the crystals on the pillars of the End out of the real world.
-					LodStructures.BUILDING.set(level.landmark);
-					try {
-						placer.placeWithBiomeCheck(planting.feature, random, origin);
-					} catch (RuntimeException e) {
-						// A modded tree may ask for more than TreeLevel has; the rest of the forest should still grow.
-						placer = new FeaturePlacer(level, this.generator);
-						if (this.reported.add(planting.feature)) {
-							LOGGER.warn("LODs may miss some trees of {}", planting.feature.feature().getRegisteredName(), e);
-						}
-					} finally {
-						level.landmark = level.groundwork = false;
-						LodStructures.BUILDING.set(false);
+		int finished = Integer.MIN_VALUE;
+		for (ChunkPos chunk : level.chunks()) {
+			if (pause != null) {
+				pause.run();
+			}
+			if (DecorationOrder.finished(chunk) > finished) {
+				finished = DecorationOrder.finished(chunk);
+				harvest.accept(finished);
+			}
+			BlockPos origin = new BlockPos(chunk.getMinBlockX(), this.dimension.minY(), chunk.getMinBlockZ());
+			long decorationSeed = random.setDecorationSeed(this.seed, origin.getX(), origin.getZ());
+			level.center = chunk;
+			level.random = this.regionRandom.at(chunk.getWorldPosition());
+			boolean built = starts.isEmpty();
+			for (Planting planting : local) {
+				if (!built && planting.step >= GenerationStep.Decoration.SURFACE_STRUCTURES.ordinal()) {
+					this.structures.build(level, starts, chunk);
+					built = true;
+				}
+				random.setFeatureSeed(decorationSeed, planting.index, planting.step);
+				level.landmark = planting.kind == Kind.LANDMARK;
+				level.groundwork = planting.kind == Kind.GROUNDWORK;
+				// Keeps the crystals on the pillars of the End out of the real world.
+				LodStructures.BUILDING.set(level.landmark);
+				try {
+					placer.placeWithBiomeCheck(planting.feature, random, origin);
+				} catch (RuntimeException e) {
+					// A modded tree may ask for more than TreeLevel has; the rest of the forest should still grow.
+					placer = new FeaturePlacer(level, this.generator);
+					if (this.reported.add(planting.feature)) {
+						LOGGER.warn("LODs may miss some trees of {}", planting.feature.feature().getRegisteredName(), e);
 					}
+				} finally {
+					level.landmark = level.groundwork = false;
+					LodStructures.BUILDING.set(false);
 				}
 			}
+			if (!built) {
+				this.structures.build(level, starts, chunk);
+			}
 		}
+		harvest.accept(Integer.MAX_VALUE);
 	}
 
 	private boolean grows(final Holder<Biome> biome, final Planting planting) {
@@ -513,8 +592,9 @@ public final class LodTrees {
 		Arrays.fill(dry, LodSampler.NO_GROUND);
 		Arrays.fill(heights, ground);
 		Arrays.fill(surface, key.surface);
-		TreeLevel level = this.level(heights, dry, surface, size, 0, 0, 1, Integer.MIN_VALUE, key.surface, (x, y, z) -> key.biome);
-		this.plant(level, Set.of(key.biome), 0, 0, chunks - 1, chunks - 1, EnumSet.of(Kind.TREE, Kind.ISLAND));
+		TreeLevel level = this.level(heights, dry, surface, size, 0, 0, 1, Integer.MIN_VALUE, key.surface, (x, y, z) -> key.biome, null, true);
+		this.plant(level, Set.of(key.biome), List.of(), EnumSet.of(Kind.TREE, Kind.ISLAND), null, finished -> {
+		});
 
 		int[] tops = new int[size * size];
 		BlockState[] states = new BlockState[size * size];
@@ -584,8 +664,8 @@ public final class LodTrees {
 
 	TreeLevel level(
 		final int[] ground, final int[] water, final BlockState[] surface, final int size, final int minX, final int minZ, final int step, final int seaLevel, final BlockState fluid,
-		final BiomeResolver biomes
+		final BiomeResolver biomes, final TreeLevel.@Nullable Underground underground, final boolean known
 	) {
-		return new TreeLevel(ground, water, surface, size, minX, minZ, step, seaLevel, fluid, biomes, this.seed, this.source, this.dimension);
+		return new TreeLevel(ground, water, surface, size, minX, minZ, step, seaLevel, fluid, biomes, underground, known, this.seed, this.source, this.dimension);
 	}
 }

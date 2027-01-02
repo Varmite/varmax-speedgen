@@ -1,5 +1,7 @@
 package varmax.speedgen;
 
+import it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap;
+import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import java.util.Arrays;
@@ -14,6 +16,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.sounds.SoundEvent;
 import net.minecraft.sounds.SoundSource;
 import net.minecraft.tags.BlockTags;
+import net.minecraft.util.Mth;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.Difficulty;
 import net.minecraft.world.DifficultyInstance;
@@ -33,13 +36,17 @@ import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.PathBlock;
 import net.minecraft.world.level.block.EntityBlock;
 import net.minecraft.world.level.block.FarmlandBlock;
+import net.minecraft.world.level.block.DoublePlantBlock;
 import net.minecraft.world.level.block.LiquidBlock;
+import net.minecraft.world.level.block.VineBlock;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.level.border.WorldBorder;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.ChunkGenerator;
 import net.minecraft.world.level.chunk.ChunkSource;
+import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.chunk.PalettedContainerFactory;
 import net.minecraft.world.level.chunk.ProtoChunk;
 import net.minecraft.world.level.chunk.UpgradeData;
@@ -70,12 +77,18 @@ final class TreeLevel implements WorldGenLevel {
 	boolean landmark;
 	/** Set while lava pools, boulders and icebergs are placed, which may dig into the ground. */
 	boolean groundwork;
-	/** The air and lava of pools under the ground, until digging reaches them. */
-	private final Long2ObjectOpenHashMap<BlockState> pools = new Long2ObjectOpenHashMap<>();
-	/** How many blocks of dirt are under the surface of each cell. Only known for ice spikes, whose roots use up more random numbers the deeper they get, which moves the next spike. */
-	int @Nullable [] soil;
-	/** The ground before any lava pools were dug, once there are some. */
-	private int @Nullable [] undug;
+	/** Whether the current tree has vines, some of which fall off again, or grew into one half of a tall plant. */
+	boolean fragile;
+	/** What was placed in the ground, such as the air and lava of pools until digging reaches them. Not drawn, but later features look at it. */
+	private final Long2ObjectOpenHashMap<BlockState> buried = new Long2ObjectOpenHashMap<>();
+	/** The chunk whose features are placed, which can only reach the chunks around it; null for no limit. */
+	@Nullable ChunkPos center;
+	/** Same as that chunk's own in WorldGenRegion. */
+	@Nullable RandomSource random;
+	/** The layers of soil and rock under the surface. */
+	private final @Nullable Underground underground;
+	/** The ground before any lava pools were dug, where there are some. */
+	private final Int2IntOpenHashMap undug = new Int2IntOpenHashMap();
 	private final int[] ground;
 	/** Exclusive top of the fluid on each cell, or NO_GROUND. */
 	private final int[] water;
@@ -83,24 +96,48 @@ final class TreeLevel implements WorldGenLevel {
 	private final int size;
 	private final int minX;
 	private final int minZ;
+	/** Cell size of the tile this is for; the land here is in blocks. */
 	private final int step;
+	/** Patches whose land is known, or null if all of it is from the start. */
+	private final boolean @Nullable [] ready;
+	/** About how high the land reaches. */
+	int highestGround;
+	/** Columns whose top block is no longer the one the land came with. */
+	private final IntOpenHashSet reshaped = new IntOpenHashSet();
 	private final int seaLevel;
 	private final BlockState fluid;
 	private final BiomeResolver biomes;
 	private final long seed;
 	private final @Nullable LodSource source;
 	private final DimensionType dimension;
-	/** Highest placed block per block column, with and without leaves. */
-	private final int[] placed;
-	private final int[] placedNoLeaves;
+	/** Highest block placed per block column that counts for each of LIVE, as vanilla keeps them while features run. */
+	private final short[][] placed;
 	private @Nullable ChunkAccess scratch;
+	private int scratchX;
+	private int scratchZ;
 	/** The last block placed that has more data, such as a chest or bee nest. */
 	private @Nullable BlockPos entityPos;
 	private @Nullable BlockState entityState;
 
+	/** Side of the squares of land that are filled in at once. */
+	static final int PATCH = 64;
+	private static final int BLOB_DEPTH = 16;
+	private static final int TALLEST_TREE = 48;
+	private static final short NOTHING = Short.MIN_VALUE;
+	private static final Heightmap.Types[] LIVE = {Heightmap.Types.WORLD_SURFACE, Heightmap.Types.OCEAN_FLOOR, Heightmap.Types.MOTION_BLOCKING, Heightmap.Types.MOTION_BLOCKING_NO_LEAVES};
+
+	interface Underground {
+		/** The block at or below the top one of a column. Null for plain rock. */
+		@Nullable BlockState get(int column, int y);
+
+		/** Fills in the land of one patch. */
+		default void prepare(final int patchX, final int patchZ) {
+		}
+	}
+
 	TreeLevel(
 		final int[] ground, final int[] water, final BlockState[] surface, final int size, final int minX, final int minZ, final int step, final int seaLevel, final BlockState fluid,
-		final BiomeResolver biomes, final long seed, final @Nullable LodSource source, final DimensionType dimension
+		final BiomeResolver biomes, final @Nullable Underground underground, final boolean known, final long seed, final @Nullable LodSource source, final DimensionType dimension
 	) {
 		this.ground = ground;
 		this.water = water;
@@ -115,45 +152,68 @@ final class TreeLevel implements WorldGenLevel {
 		this.seed = seed;
 		this.source = source;
 		this.dimension = dimension;
-		this.placed = new int[size * step * size * step];
-		Arrays.fill(this.placed, Integer.MIN_VALUE);
-		this.placedNoLeaves = this.placed.clone();
+		this.underground = underground;
+		this.ready = known ? null : new boolean[Mth.square(size / PATCH)];
+		this.placed = new short[LIVE.length][size * size];
+		for (short[] heights : this.placed) {
+			Arrays.fill(heights, NOTHING);
+		}
 	}
 
 	private int cell(final int x, final int z) {
-		return Math.clamp(Math.floorDiv(x - this.minX, this.step), 0, this.size - 1) * this.size + Math.clamp(Math.floorDiv(z - this.minZ, this.step), 0, this.size - 1);
+		int column = Math.clamp(x - this.minX, 0, this.size - 1);
+		int row = Math.clamp(z - this.minZ, 0, this.size - 1);
+		if (this.ready != null) {
+			int patch = column / PATCH * (this.size / PATCH) + row / PATCH;
+			if (!this.ready[patch]) {
+				this.ready[patch] = true;
+				this.underground.prepare(column / PATCH, row / PATCH);
+			}
+		}
+		return column * this.size + row;
+	}
+
+	/** Those on this land, in the order their features are placed. */
+	List<ChunkPos> chunks() {
+		return DecorationOrder.sweep(this.minX >> 4, this.minZ >> 4, this.minX + this.size - 1 >> 4, this.minZ + this.size - 1 >> 4);
 	}
 
 	private int column(final int x, final int z) {
-		int width = this.size * this.step;
 		int column = x - this.minX;
 		int row = z - this.minZ;
-		return column < 0 || row < 0 || column >= width || row >= width ? -1 : column * width + row;
+		return column < 0 || row < 0 || column >= this.size || row >= this.size ? -1 : column * this.size + row;
+	}
+
+	private @Nullable BlockState surface(final int cell) {
+		return this.surface[cell] == null && this.underground != null ? this.underground.get(cell, this.ground[cell]) : this.surface[cell];
 	}
 
 	@Override
 	public BlockState getBlockState(final BlockPos pos) {
-		BlockState state = this.blocks.get(pos.asLong());
-		if (state != null) {
-			return state;
-		}
 		int cell = this.cell(pos.getX(), pos.getZ());
 		int top = this.ground[cell];
 		if (top == LodSampler.NO_GROUND || pos.getY() > top) {
-			return top != LodSampler.NO_GROUND && pos.getY() < this.water[cell] ? this.fluid : Blocks.AIR.defaultBlockState();
+			BlockState state = this.blocks.get(pos.asLong());
+			return state != null ? state : top != LodSampler.NO_GROUND && pos.getY() < this.water[cell] ? this.fluid : Blocks.AIR.defaultBlockState();
 		}
-		if (this.soil != null && pos.getY() < top && pos.getY() >= top - this.soil[cell]) {
-			return Blocks.DIRT.defaultBlockState();
+		BlockState state = this.buried.get(pos.asLong());
+		if (state == null) {
+			state = pos.getY() == top ? this.surface(cell) : this.underground != null ? this.underground.get(cell, pos.getY()) : null;
 		}
-		return pos.getY() == top && this.surface[cell] != null ? this.surface[cell] : Blocks.STONE.defaultBlockState();
+		return state == null ? Blocks.STONE.defaultBlockState() : state;
 	}
 
 	@Override
 	public boolean setBlock(final BlockPos pos, final BlockState state, final @Block.UpdateFlags int updateFlags, final int updateLimit) {
+		if (!this.ensureCanWrite(pos)) {
+			return false;
+		}
 		if (state.is(Blocks.BARRIER)) {
 			// Templates put one where a chest or the like comes next.
 			return true;
 		}
+		BlockState old = this.blocks.get(pos.asLong());
+		this.fragile |= state.getBlock() instanceof VineBlock || old != null && old.getBlock() != state.getBlock() && (old.getBlock() instanceof DoublePlantBlock || old.getBlock() instanceof VineBlock);
 		if (state.hasBlockEntity()) {
 			this.entityPos = pos.immutable();
 			this.entityState = state;
@@ -161,20 +221,24 @@ final class TreeLevel implements WorldGenLevel {
 		int cell = this.cell(pos.getX(), pos.getZ());
 		if (this.ground[cell] != LodSampler.NO_GROUND && pos.getY() <= this.ground[cell]) {
 			boolean pool = this.groundwork && (state.is(Blocks.CAVE_AIR) || state.getBlock() instanceof LiquidBlock);
-			boolean sampled = Math.floorMod(pos.getX() - this.minX, this.step) == 0 && Math.floorMod(pos.getZ() - this.minZ, this.step) == 0;
-			// Village paths, farmland and floors. The sampler shares this array, so the ground takes on their look.
-			// Also gravel, clay and podzol, but on coarse cells not the bit of dirt under each trunk.
-			if (sampled && pos.getY() == this.ground[cell] && this.column(pos.getX(), pos.getZ()) >= 0 && coversGround(state) && (this.building || this.step == 1 || !state.is(Blocks.DIRT))) {
-				this.surface[cell] = state;
-			} else if (sampled && pool) {
-				this.pools.put(pos.asLong(), state);
-				this.dig(cell, pos.getX(), pos.getZ());
+			// Village paths, farmland and floors, and gravel, clay and podzol: the ground takes on their look.
+			if (pos.getY() == this.ground[cell] && this.column(pos.getX(), pos.getZ()) >= 0 && coversGround(state)) {
+				this.reshaped.add(cell);
+				// Snow on top is drawn by the mesher.
+				this.surface[cell] = state.hasProperty(BlockStateProperties.SNOWY) ? state.setValue(BlockStateProperties.SNOWY, false) : state;
+				this.buried.remove(pos.asLong());
+			} else {
+				this.buried.put(pos.asLong(), state);
+				if (pool) {
+					this.dig(cell, pos.getX(), pos.getZ());
+				}
 			}
 			return true;
 		}
 		if (state.isAir() || state == this.fluid && pos.getY() < this.water[cell]) {
 			this.blocks.remove(pos.asLong());
 			this.built.remove(pos.asLong());
+			this.updateHeights(pos, state);
 			return true;
 		}
 		this.blocks.put(pos.asLong(), state);
@@ -184,28 +248,69 @@ final class TreeLevel implements WorldGenLevel {
 		} else {
 			this.built.remove(pos.asLong());
 		}
+		this.updateHeights(pos, state);
+		return true;
+	}
+
+	@Override
+	public boolean ensureCanWrite(final BlockPos pos) {
+		return this.center == null || this.center.getChessboardDistance(pos.getX() >> 4, pos.getZ() >> 4) <= 1;
+	}
+
+	/** As in Heightmap.update. */
+	private void updateHeights(final BlockPos pos, final BlockState state) {
 		int column = this.column(pos.getX(), pos.getZ());
-		if (column >= 0) {
-			if (state.is(BlockTags.BLOCKS_MOTION_IN_HEIGHTMAP)) {
-				this.placed[column] = Math.max(this.placed[column], pos.getY());
-			}
-			if (state.is(BlockTags.BLOCKS_MOTION_IN_HEIGHTMAP_NO_LEAVES)) {
-				this.placedNoLeaves[column] = Math.max(this.placedNoLeaves[column], pos.getY());
+		for (int i = 0; column >= 0 && i < LIVE.length; i++) {
+			short[] heights = this.placed[i];
+			if (LIVE[i].isOpaque().test(state)) {
+				heights[column] = (short)Math.max(heights[column], pos.getY());
+			} else if (heights[column] == pos.getY()) {
+				int ground = this.ground[this.cell(pos.getX(), pos.getZ())];
+				int y = pos.getY() - 1;
+				BlockState below = null;
+				while (y > ground && y >= this.getMinY() && ((below = this.blocks.get(BlockPos.asLong(pos.getX(), y, pos.getZ()))) == null || !LIVE[i].isOpaque().test(below))) {
+					y--;
+				}
+				heights[column] = y > ground && y >= this.getMinY() ? (short)y : NOTHING;
 			}
 		}
-		return true;
+	}
+
+	/** Whether a biome can have snow anywhere on this land, by the lowest temperature of Biome.getHeightAdjustedTemperature. */
+	boolean mayFreeze(final Biome biome) {
+		int highest = this.highestGround + TALLEST_TREE;
+		return biome.hasPrecipitation() && biome.getBaseTemperature() - Math.max(0, highest + 8 - this.seaLevel - 17) * 0.05F / 40.0F < 0.15F;
+	}
+
+	/** Copies what features did to the top of a block column to a cell of a coarse tile. */
+	void copyTop(final int x, final int z, final int index, final int[] ground, final BlockState[] surface) {
+		int cell = this.cell(x, z);
+		if (this.reshaped.contains(cell)) {
+			BlockState top = this.surface(cell);
+			// Not the bit of dirt under each trunk.
+			if (this.undug.containsKey(cell) || top != null && !top.is(Blocks.DIRT)) {
+				ground[index] = this.ground[cell];
+				surface[index] = top;
+			}
+		}
+	}
+
+	int groundAt(final int x, final int z) {
+		return this.ground[this.cell(x, z)];
 	}
 
 	/** Lowers the ground while its highest block is air. shortcut: land that hangs over a pool stays filled, upgrade if pools in slopes look too small. */
 	private void dig(final int cell, final int x, final int z) {
-		BlockState top = this.pools.get(BlockPos.asLong(x, this.ground[cell], z));
-		if (this.undug == null && top != null && top.isAir()) {
-			this.undug = this.ground.clone();
+		BlockState top = this.buried.get(BlockPos.asLong(x, this.ground[cell], z));
+		BlockState before = top != null && top.isAir() ? this.surface(cell) : null;
+		if (top != null && top.isAir()) {
+			this.undug.putIfAbsent(cell, this.ground[cell]);
 		}
 		while (top != null && top.isAir()) {
 			this.ground[cell]--;
-			top = this.pools.get(BlockPos.asLong(x, this.ground[cell], z));
-			this.surface[cell] = top != null ? top : this.surface[cell] != null && this.surface[cell].is(Blocks.GRASS_BLOCK) ? Blocks.DIRT.defaultBlockState() : this.surface[cell];
+			this.reshaped.add(cell);
+			top = this.buried.get(BlockPos.asLong(x, this.ground[cell], z));
+			this.surface[cell] = top != null ? top : before != null && before.is(Blocks.GRASS_BLOCK) ? Blocks.DIRT.defaultBlockState() : before;
 		}
 	}
 
@@ -219,7 +324,7 @@ final class TreeLevel implements WorldGenLevel {
 		int cell = this.cell(x, z);
 		// The WG height maps are frozen before features run.
 		boolean frozen = type == Heightmap.Types.OCEAN_FLOOR_WG || type == Heightmap.Types.WORLD_SURFACE_WG;
-		int top = (frozen && this.undug != null ? this.undug : this.ground)[cell];
+		int top = frozen ? this.undug.getOrDefault(cell, this.ground[cell]) : this.ground[cell];
 		boolean floor = type == Heightmap.Types.OCEAN_FLOOR || type == Heightmap.Types.OCEAN_FLOOR_WG;
 		if (this.water[cell] > top && !floor) {
 			top = this.water[cell] - 1;
@@ -232,7 +337,8 @@ final class TreeLevel implements WorldGenLevel {
 			return this.source().generator().getFirstFreeHeight(x, z, closest, this, this.source().structureState().randomState());
 		}
 		if (column >= 0 && !frozen) {
-			top = Math.max(top, (type == Heightmap.Types.MOTION_BLOCKING_NO_LEAVES ? this.placedNoLeaves : this.placed)[column]);
+			short highest = this.placed[Arrays.asList(LIVE).indexOf(type)][column];
+			top = highest == NOTHING ? top : Math.max(top, highest);
 		}
 		return top == LodSampler.NO_GROUND ? this.getMinY() : top + 1;
 	}
@@ -329,7 +435,7 @@ final class TreeLevel implements WorldGenLevel {
 
 	@Override
 	public RandomSource getRandom() {
-		return RandomSource.create(this.seed);
+		return this.random != null ? this.random : RandomSource.create(this.seed);
 	}
 
 	/** Filling chests and bee nests uses up random numbers, which decide where the next tree goes. */
@@ -388,8 +494,15 @@ final class TreeLevel implements WorldGenLevel {
 	public ChunkAccess getChunk(final int chunkX, final int chunkZ, final ChunkStatus status, final boolean loadOrGenerate) {
 		// Features only leave notes for later generation steps here, which LODs do not have.
 		if (this.scratch == null) {
-			this.scratch = new ProtoChunk(new ChunkPos(chunkX, chunkZ), UpgradeData.EMPTY, this, PalettedContainerFactory.create(this.registryAccess()), null);
+			this.scratch = new ProtoChunk(new ChunkPos(chunkX, chunkZ), UpgradeData.EMPTY, this, PalettedContainerFactory.create(this.registryAccess()), null) {
+				@Override
+				public LevelChunkSection getSection(final int index) {
+					return new Window(super.getSection(index), TreeLevel.this.scratchX << 4, TreeLevel.this.getSectionYFromSectionIndex(index) << 4, TreeLevel.this.scratchZ << 4);
+				}
+			};
 		}
+		this.scratchX = chunkX;
+		this.scratchZ = chunkZ;
 		return this.scratch;
 	}
 
@@ -442,5 +555,42 @@ final class TreeLevel implements WorldGenLevel {
 
 	private static UnsupportedOperationException unsupported() {
 		return new UnsupportedOperationException("Not available while building LODs");
+	}
+
+	/** Blobs of gravel and dirt go straight into chunk sections; this passes them on. */
+	private final class Window extends LevelChunkSection {
+		private final int minX;
+		private final int minY;
+		private final int minZ;
+
+		Window(final LevelChunkSection empty, final int minX, final int minY, final int minZ) {
+			super(empty.getStates(), empty.getBiomes());
+			this.minX = minX;
+			this.minY = minY;
+			this.minZ = minZ;
+		}
+
+		@Override
+		public BlockState getBlockState(final int x, final int y, final int z) {
+			BlockPos pos = new BlockPos(this.minX + x, this.minY + y, this.minZ + z);
+			// shortcut: blobs further down are left out, upgrade if something that grows in deep caves is missed.
+			return TreeLevel.this.ground[TreeLevel.this.cell(pos.getX(), pos.getZ())] - pos.getY() > BLOB_DEPTH ? Blocks.AIR.defaultBlockState() : TreeLevel.this.getBlockState(pos);
+		}
+
+		@Override
+		public BlockState setBlockState(final int x, final int y, final int z, final BlockState state, final boolean checkThreading) {
+			BlockPos pos = new BlockPos(this.minX + x, this.minY + y, this.minZ + z);
+			BlockState old = TreeLevel.this.getBlockState(pos);
+			TreeLevel.this.setBlock(pos, state, 0, 0);
+			return old;
+		}
+
+		@Override
+		public void acquire() {
+		}
+
+		@Override
+		public void release() {
+		}
 	}
 }

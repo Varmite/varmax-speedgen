@@ -44,7 +44,7 @@ final class LodStructures {
 	/** How many chunks a structure can reach from the one it starts in, as in ChunkGenerator.createReferences. */
 	private static final int REACH = 8;
 	/** How far structures bend the land around them, as in Beardifier. */
-	private static final int BEARD_RADIUS = 12;
+	static final int BEARD_RADIUS = 12;
 	private static final int MAX_IDLE_STARTS = 4096;
 	private static final Logger LOGGER = LogUtils.getLogger();
 
@@ -153,7 +153,7 @@ final class LodStructures {
 				LodSampler.Land ground = this.sampler.land(minX, minZ, size);
 				TreeLevel land = new TreeLevel(
 					ground.ground(), ground.water(), new BlockState[size * size], size, minX, minZ, 1, this.generator.getSeaLevel(), Blocks.WATER.defaultBlockState(),
-					this.source.biomes(), this.state.getLevelSeed(), this.source, this.dimension
+					this.source.biomes(), null, true, this.state.getLevelSeed(), this.source, this.dimension
 				);
 				BoundingBox column = new BoundingBox(box.minX(), this.heights.getMinY(), box.minZ(), box.maxX(), this.heights.getMaxY(), box.maxZ());
 				place(land, () -> piece.postProcess(
@@ -213,8 +213,7 @@ final class LodStructures {
 	}
 
 	/** Builds the parts of the structures that lie in one chunk. */
-	void build(final TreeLevel land, final List<StructureStart> starts, final int chunkX, final int chunkZ) {
-		ChunkPos chunk = new ChunkPos(chunkX, chunkZ);
+	void build(final TreeLevel land, final List<StructureStart> starts, final ChunkPos chunk) {
 		BoundingBox area = new BoundingBox(chunk.getMinBlockX(), this.heights.getMinY() + 1, chunk.getMinBlockZ(), chunk.getMaxBlockX(), this.heights.getMaxY(), chunk.getMaxBlockZ());
 		for (StructureStart start : starts) {
 			if (!start.getBoundingBox().intersects(area)) {

@@ -25,6 +25,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Deque;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.PriorityBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -68,6 +70,8 @@ public final class LodRenderer {
 	/** shortcut: with the depth shader packs get, positions further away are off by several percent, raise when packs read it more exactly. */
 	private static final double SHADER_LIMIT = 32_768.0;
 	private static final Logger LOGGER = LogUtils.getLogger();
+	/** Priority values from here on are for work that can wait. */
+	private static final double LAST = 1.0E12;
 	/** Level 0 has 1-block cells; the four tiles of the top level span the full 60 million block world. */
 	private static final int TOP_LEVEL = 19;
 	private static final int WORLD_LIMIT = 30_000_000;
@@ -188,6 +192,8 @@ public final class LodRenderer {
 	private FrustumIntersection view = new FrustumIntersection();
 	/** The first fill of a world, which goes outward at full detail. Afterwards coarser land stands in for whatever is missing. */
 	private boolean opening;
+	/** Whether land is still missing or too coarse somewhere. */
+	private boolean busy;
 	private boolean gap;
 	/** Chunks real terrain keeps covering for a while, less two at the rim so their LODs are ready when they stop. */
 	private long[] hidden = new long[MASK_CHUNKS * MASK_CHUNKS / 64];
@@ -285,6 +291,35 @@ public final class LodRenderer {
 		int inside;
 		/** What the shader gets to know about this tile, once it is drawn this frame. */
 		@Nullable GpuBufferSlice uniforms;
+		/** Whether its trees stand exactly where the game puts them, and if not, the version that gets built in quiet moments to take its place. */
+		boolean exact;
+		@Nullable Tile better;
+
+		/** The version to show. Changing in the middle of a fade would leave holes. */
+		Tile best() {
+			return this.better != null && this.better.ready && (this.better.previous != 0 || this.fadingIn() == 0) ? this.better : this;
+		}
+
+		/** Quarters that either version showed a frame earlier. */
+		int wasShown() {
+			return this.better == null ? this.previous : this.previous | this.better.previous;
+		}
+
+		/** Turns into the better version, once nothing of this one is left on screen. */
+		void improve() {
+			if (this.better == null || !this.better.ready || this.quarters != 0 || this.fade[0] + this.fade[1] + this.fade[2] + this.fade[3] > 0.0F) {
+				return;
+			}
+			Tile next = this.better;
+			this.better = null;
+			free(this);
+			this.buffer = next.buffer;
+			this.mesh = next.mesh;
+			this.quarters = next.quarters;
+			this.previous = next.previous;
+			System.arraycopy(next.fade, 0, this.fade, 0, 4);
+			this.exact = true;
+		}
 
 		/** Quarters that are still fading in. */
 		int fadingIn() {
@@ -302,6 +337,7 @@ public final class LodRenderer {
 
 		Tile(final Key key) {
 			this.key = key;
+			this.exact = !LodSampler.isSlow(key.step());
 		}
 	}
 
@@ -323,6 +359,11 @@ public final class LodRenderer {
 	/** True once every tile the camera wants has been built and uploaded. */
 	public boolean complete() {
 		return this.active() && !this.opening && this.world.tiles.values().stream().noneMatch(tile -> tile.queued);
+	}
+
+	/** True once all the trees that the camera sees stand exactly where the game puts them, for tests. */
+	public boolean sharp() {
+		return this.complete() && this.world.tiles.values().stream().noneMatch(tile -> tile.better != null) && this.visible.stream().allMatch(entry -> entry.tile.exact);
 	}
 
 	/** How far land is finished; everything beyond is still in the fog. */
@@ -397,6 +438,9 @@ public final class LodRenderer {
 			tile.buffer.close();
 			tile.buffer = null;
 		}
+		if (tile.better != null) {
+			free(tile.better);
+		}
 	}
 
 	/** Chooses this frame's tiles and uploads finished ones. Must run before the render pass opens. */
@@ -438,7 +482,7 @@ public final class LodRenderer {
 		this.fade(this.world, seconds);
 		this.drawn.sort(Comparator.comparingDouble(tile -> distance(tile.key, camera)));
 		this.world.tiles.values().removeIf(tile -> {
-			boolean unused = !tile.queued && this.frame - tile.lastUsed > UNUSED_FRAMES;
+			boolean unused = !tile.queued && (tile.better == null || !tile.better.queued) && this.frame - tile.lastUsed > UNUSED_FRAMES;
 			if (unused) {
 				free(tile);
 			}
@@ -573,7 +617,7 @@ public final class LodRenderer {
 	private static boolean wasShown(final World world, final Key key, final int quarter) {
 		for (Key at = key; at.level < TOP_LEVEL; at = at.parent()) {
 			Tile parent = world.tiles.get(at.parent());
-			if (parent != null && (parent.previous >> at.index() & 1) != 0) {
+			if (parent != null && (parent.wasShown() >> at.index() & 1) != 0) {
 				return true;
 			}
 		}
@@ -582,7 +626,7 @@ public final class LodRenderer {
 
 	private static boolean wasShownBelow(final World world, final Key key) {
 		Tile tile = world.tiles.get(key);
-		if (tile != null && tile.previous != 0) {
+		if (tile != null && tile.wasShown() != 0) {
 			return true;
 		}
 		// Coarser tiles are kept for every finer one, so a missing tile has nothing below it, except at first while a world opens.
@@ -600,8 +644,10 @@ public final class LodRenderer {
 		float change = tenths > 0 ? seconds * 10.0F / tenths : 1.0F;
 		this.takeOver(change);
 		for (Tile tile : world.tiles.values()) {
-			tile.previous = tile.quarters;
-			tile.quarters = 0;
+			startFade(tile);
+			if (tile.better != null) {
+				startFade(tile.better);
+			}
 		}
 		for (Shown entry : this.visible) {
 			entry.tile.quarters = ~entry.covered & 15;
@@ -610,22 +656,40 @@ public final class LodRenderer {
 			Tile tile = entry.tile;
 			for (int i = 0; i < 4; i++) {
 				// Land with nothing on screen before it appears at once: fading it in would let the sky through.
-				if ((tile.quarters & ~tile.previous & 1 << i) != 0 && !wasShown(world, tile.key, i)) {
+				if ((tile.quarters & ~world.tiles.get(tile.key).wasShown() & 1 << i) != 0 && !wasShown(world, tile.key, i)) {
 					tile.fade[i] = 1.0F;
 				}
 			}
 		}
 		this.drawn.clear();
 		for (Tile tile : world.tiles.values()) {
-			boolean seen = false;
-			for (int i = 0; i < 4; i++) {
-				tile.fade[i] = Math.clamp(tile.fade[i] + ((tile.quarters >> i & 1) != 0 ? change : -change), 0.0F, 1.0F);
-				seen |= tile.fade[i] > 0.0F;
+			fade(tile, change);
+			if (tile.better != null) {
+				fade(tile.better, change);
+				tile.improve();
 			}
-			if (seen && tile.buffer != null) {
-				tile.lastUsed = this.frame;
-				this.drawn.add(tile);
+			this.addDrawn(tile);
+			if (tile.better != null) {
+				this.addDrawn(tile.better);
 			}
+		}
+	}
+
+	private static void startFade(final Tile tile) {
+		tile.previous = tile.quarters;
+		tile.quarters = 0;
+	}
+
+	private static void fade(final Tile tile, final float change) {
+		for (int i = 0; i < 4; i++) {
+			tile.fade[i] = Math.clamp(tile.fade[i] + ((tile.quarters >> i & 1) != 0 ? change : -change), 0.0F, 1.0F);
+		}
+	}
+
+	private void addDrawn(final Tile tile) {
+		if (tile.buffer != null && tile.fade[0] + tile.fade[1] + tile.fade[2] + tile.fade[3] > 0.0F) {
+			tile.lastUsed = this.frame;
+			this.drawn.add(tile);
 		}
 	}
 
@@ -824,6 +888,9 @@ public final class LodRenderer {
 	private Tile request(final World world, final Key key, final CameraRenderState camera) {
 		Tile tile = world.tiles.computeIfAbsent(key, Tile::new);
 		tile.lastUsed = this.frame;
+		if (tile.better != null) {
+			tile.better.lastUsed = this.frame;
+		}
 		long urgent = contains(this.aims, key) ? this.aimSince : 0L;
 		if (!tile.ready && tile.queued && urgent > tile.urgent) {
 			tile.urgent = urgent;
@@ -844,6 +911,18 @@ public final class LodRenderer {
 			this.executor.execute(tile.job);
 		}
 		return tile;
+	}
+
+	/** Lines up the exact version of a tile on screen, for when there is nothing else to do. */
+	private void sharpen(final World world, final Tile tile, final CameraRenderState camera) {
+		if (this.busy || this.opening || !tile.ready || tile.exact || tile.better != null && (tile.better.ready || tile.better.queued)) {
+			return;
+		}
+		tile.better = tile.better == null ? new Tile(tile.key) : tile.better;
+		tile.better.exact = true;
+		tile.better.lastUsed = this.frame;
+		tile.better.queued = true;
+		this.executor.execute(new Job(world, tile.better, LAST + distance(tile.key, camera)));
 	}
 
 	/** Whether one of these finest tiles is this one or lies in it. */
@@ -951,6 +1030,7 @@ public final class LodRenderer {
 	}
 
 	private void selectAll(final World world, final CameraRenderState camera) {
+		this.busy = world.tiles.values().stream().anyMatch(tile -> tile.queued);
 		this.visible.clear();
 		this.nearestMissing = FAR_PLANE;
 		this.gap = false;
@@ -998,7 +1078,7 @@ public final class LodRenderer {
 			boolean allowed = !this.opening || missing != COVERED && this.nearestMissing < this.shown && key.level - missing <= MAX_FALLBACK;
 			Tile tile = allowed ? this.request(world, key, camera) : world.tiles.get(key);
 			// A second change halfway through a fade would leave holes, so finish this one first.
-			int held = tile != null && tile.ready ? tile.fadingIn() : 0;
+			int held = tile != null && tile.ready ? tile.best().fadingIn() : 0;
 			covered &= ~held;
 			if (covered == 15) {
 				return COVERED;
@@ -1015,6 +1095,7 @@ public final class LodRenderer {
 			return COVERED;
 		}
 		Tile tile = this.request(world, key, camera);
+		this.sharpen(world, tile, camera);
 		int start = this.visible.size();
 		if ((!tile.ready || this.fadingBelow(world, key, MAX_FALLBACK)) && this.showChildren(world, key, MAX_FALLBACK)) {
 			return COVERED;
@@ -1031,7 +1112,7 @@ public final class LodRenderer {
 	private boolean fadingBelow(final World world, final Key key, final int depth) {
 		for (int i = 0; i < 4 && key.level > 0 && depth > 0; i++) {
 			Tile child = world.tiles.get(key.child(i));
-			if (child != null && child.fadingIn() != 0 || this.fadingBelow(world, key.child(i), depth - 1)) {
+			if (child != null && child.best().fadingIn() != 0 || this.fadingBelow(world, key.child(i), depth - 1)) {
 				return true;
 			}
 		}
@@ -1057,8 +1138,10 @@ public final class LodRenderer {
 
 	private void show(final Tile tile, final int covered) {
 		tile.lastUsed = this.frame;
-		if (tile.buffer != null) {
-			this.visible.add(new Shown(tile, covered));
+		Tile best = tile.best();
+		best.lastUsed = this.frame;
+		if (best.buffer != null) {
+			this.visible.add(new Shown(best, covered));
 		}
 	}
 
@@ -1353,12 +1436,15 @@ public final class LodRenderer {
 			}
 			Key key = this.tile.key;
 			try {
-				this.build(key, false);
+				this.build(key, this.tile.exact ? LodSampler.Detail.EXACT : LodSampler.Detail.QUICK);
+			} catch (CancellationException e) {
+				this.tile.queued = false;
+				return;
 			} catch (Throwable e) {
 				// Also errors of other mods' blocks: without an answer the tile would count as being built forever.
 				LOGGER.error("Could not build LOD tile {}, trying without caves, plants and buildings", key, e);
 				try {
-					this.build(key, true);
+					this.build(key, this.priority < LAST ? LodSampler.Detail.PLAIN : LodSampler.Detail.QUICK);
 				} catch (Throwable again) {
 					LOGGER.error("Could not build LOD tile {} at all", key, again);
 				}
@@ -1366,8 +1452,20 @@ public final class LodRenderer {
 			this.world.finish(this.tile);
 		}
 
-		private void build(final Key key, final boolean plain) {
-			LodSampler.Tile columns = this.world.sampler.sample(key.originX(), key.originZ(), key.step(), plain);
+		/** Lets everything more important go first, however long this takes. */
+		private void pause() {
+			if (this.world.closed || LodRenderer.this.frame - this.tile.lastUsed > 60) {
+				throw new CancellationException();
+			}
+			BlockingQueue<Runnable> queue = LodRenderer.this.executor.getQueue();
+			while (queue.peek() instanceof Job next && next.priority < LAST && queue.remove(next)) {
+				next.run();
+			}
+		}
+
+		private void build(final Key key, final LodSampler.Detail detail) {
+			LodSampler.Tile columns = this.world.sampler.sample(key.originX(), key.originZ(), key.step(), detail, this.priority < LAST ? () -> {
+			} : this::pause);
 			this.tile.mesh = LodMesher.build(columns, this.world.sampler, this.world.materials, key.originX(), key.originZ(), key.step());
 		}
 	}

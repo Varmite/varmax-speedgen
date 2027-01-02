@@ -11,7 +11,7 @@
 		"preLaunch": ["varmax.speedgen.fabric.SodiumCheck"],
 		"sodium:config_api_user": ["varmax.speedgen.fabric.SodiumOptions"]
 	},
-	"mixins": ["varmax_speedgen.mixins.json", "varmax_speedgen.iris.mixins.json"],
+	"mixins": ["varmax_speedgen.mixins.json", "varmax_speedgen.order.mixins.json", "varmax_speedgen.iris.mixins.json"],
 	"depends": {
 		"fabricloader": ">=${loader_version}",
 		"minecraft": "~${minecraft_version}",

@@ -1,0 +1,8 @@
+{
+	"required": true,
+	"package": "varmax.speedgen.fabric.mixin",
+	"compatibilityLevel": "JAVA_25",
+	"plugin": "varmax.speedgen.fabric.OrderPlugin",
+	"mixins": ["ChunkGenerationTaskMixin", "ChunkStepBuilderMixin"],
+	"injectors": { "defaultRequire": 1 }
+}
